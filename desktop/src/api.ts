@@ -365,7 +365,52 @@ export type LocalProbe = {
 export type LocalInstallStatus = { running: boolean; exitCode: number | null; log: string };
 
 export const localProbe = () => invoke<LocalProbe>("local_probe");
-export const localInstallStart = (repository: string) => invoke<void>("local_install_start", { repository });
+export const localInstallStart = (repository: string, location?: string | null) =>
+  invoke<void>("local_install_start", { repository, location: location ?? null });
 export const localInstallStatus = () => invoke<LocalInstallStatus | null>("local_install_status");
 export const localInstallCancel = () => invoke<void>("local_install_cancel");
 export const localConnect = () => invoke<SystemInfo>("local_connect");
+
+// ---------- Local (native Windows) worker ----------
+
+export type LocalSettings = { mode: "native" | "wsl"; root: string | null; stopOnExit: boolean };
+
+export type Drive = {
+  letter: string;
+  label: string;
+  fileSystem: string;
+  driveType: string;
+  busType: string;
+  sizeBytes: number;
+  freeBytes: number;
+};
+
+export type NativeEngine = {
+  name: string;
+  port: number;
+  running: boolean;
+  pid: number | null;
+  uptime_seconds: number;
+  restarts: number;
+  last_exit: number | null;
+};
+
+export type NativeStatus = {
+  root: string | null;
+  installed: boolean;
+  running: boolean;
+  engines: NativeEngine[] | null;
+  cuda: string | null;
+};
+
+export type StorageItem = { key: string; label: string; path: string; bytes: number; clearable: boolean };
+
+export const localSettingsGet = () => invoke<LocalSettings>("local_settings_get");
+export const localSettingsSet = (settings: LocalSettings) => invoke<LocalSettings>("local_settings_set", { settings });
+export const localDrives = () => invoke<Drive[]>("local_drives");
+export const localNativeInstallStart = (repository: string) => invoke<void>("local_native_install_start", { repository });
+export const localNativeStatus = () => invoke<NativeStatus>("local_native_status");
+export const localNativeStart = () => invoke<void>("local_native_start");
+export const localNativeStop = () => invoke<void>("local_native_stop");
+export const localStorageReport = () => invoke<StorageItem[]>("local_storage");
+export const localStorageClear = (key: string) => invoke<void>("local_storage_clear", { key });

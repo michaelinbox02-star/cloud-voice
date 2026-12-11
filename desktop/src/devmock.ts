@@ -124,6 +124,20 @@ if (import.meta.env.DEV && !("__TAURI_INTERNALS__" in window)) {
       notes: [],
     },
     local_install_status: null,
+    local_settings_get: { mode: "native", root: "E:\\CloudVoice", stopOnExit: true },
+    local_settings_set: { mode: "native", root: "E:\\CloudVoice", stopOnExit: true },
+    local_drives: [
+      { letter: "C", label: "Windows", fileSystem: "NTFS", driveType: "Fixed", busType: "NVMe", sizeBytes: 999e9, freeBytes: 14.8e9 },
+      { letter: "D", label: "Data", fileSystem: "NTFS", driveType: "Fixed", busType: "SATA", sizeBytes: 2000e9, freeBytes: 812e9 },
+      { letter: "E", label: "Samsung T7", fileSystem: "exFAT", driveType: "Fixed", busType: "USB", sizeBytes: 1000e9, freeBytes: 640e9 },
+    ],
+    local_native_status: {
+      root: "E:\\CloudVoice",
+      installed: true,
+      running: true,
+      cuda: "cu121",
+      engines: ["api", "tts", "seed", "realtime", "rvc"].map((name, index) => ({ name, port: [8765, 8793, 8790, 8791, 8792][index], running: index !== 4, pid: 100 + index, uptime_seconds: 300, restarts: index === 4 ? 2 : 0, last_exit: null })),
+    },
     deploy_status: null,
     latest_auto_backup: null,
   };

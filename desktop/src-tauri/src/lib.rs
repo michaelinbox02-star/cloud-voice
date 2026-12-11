@@ -1220,9 +1220,25 @@ pub fn run() {
             local::local_install_status,
             local::local_install_cancel,
             local::local_connect,
+            local::local_settings_get,
+            local::local_settings_set,
+            local::local_drives,
+            local::local_native_install_start,
+            local::local_native_status,
+            local::local_native_start,
+            local::local_native_stop,
+            local::local_storage,
+            local::local_storage_clear,
         ])
-        .run(tauri::generate_context!())
-        .expect("Cloud Voice Studio failed to start");
+        .build(tauri::generate_context!())
+        .expect("Cloud Voice Studio failed to start")
+        .run(|app, event| {
+            if let tauri::RunEvent::Exit = event {
+                // Free the GPU: a local worker the user did not ask to keep
+                // running stops with the app.
+                local::stop_on_exit(app);
+            }
+        });
 }
 
 #[cfg(test)]
