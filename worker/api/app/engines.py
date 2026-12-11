@@ -90,3 +90,20 @@ def tts_warmup() -> dict:
 
 def tts_speech(payload: dict) -> dict:
     return _post(f"{config.TTS_ENGINE_URL}/v1/speech", payload, timeout=1800)
+
+
+def openvoice_health() -> dict:
+    return _get(f"{config.OPENVOICE_ENGINE_URL}/health")
+
+
+def openvoice_warmup() -> dict:
+    return _post(f"{config.OPENVOICE_ENGINE_URL}/v1/warmup", {}, timeout=1800)
+
+
+def openvoice_convert(payload: dict) -> dict:
+    return _post(f"{config.OPENVOICE_ENGINE_URL}/v1/convert", payload, timeout=3600)
+
+
+def openvoice_speech(payload: dict) -> dict:
+    # First use of a language downloads its MeloTTS model.
+    return _post(f"{config.OPENVOICE_ENGINE_URL}/v1/speech", payload, timeout=3600)

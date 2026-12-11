@@ -21,6 +21,7 @@ const ENGINE_NAMES: Record<string, string> = {
   realtime: "Realtime streaming",
   rvc: "RVC voices and training",
   tts: "Text to speech",
+  openvoice: "OpenVoice (fast, 6 languages)",
 };
 
 function greeting() {
@@ -79,6 +80,7 @@ export function HomePage({ online, system: initial, rentals, onNavigate, onOpenJ
   );
   const engines = Object.entries(system?.engines ?? {});
   const readyCount = engines.filter(([, engine]) => engine.status === "ready").length;
+  const engineTotal = engines.filter(([name, engine]) => !(name === "openvoice" && engine.status === "unavailable")).length;
   const activeJobs = jobs.filter((job) => job.status === "queued" || job.status === "running");
 
   return (
@@ -92,7 +94,7 @@ export function HomePage({ online, system: initial, rentals, onNavigate, onOpenJ
             </h1>
             <p className="lede" style={{ marginBottom: 18 }}>
               {online
-                ? `${gpu?.name ?? "GPU worker"} · ${readyCount}/${engines.length || 4} engines ready · ${system?.voices ?? 0} voices`
+                ? `${gpu?.name ?? "GPU worker"} · ${readyCount}/${engineTotal || 4} engines ready · ${system?.voices ?? 0} voices`
                 : launch.running
                   ? `Setting up ${launch.gpuName}. You can keep using the app while it installs.`
                   : "Rent a cloud GPU in one click, or run everything on this PC's own graphics card."}
@@ -178,13 +180,18 @@ export function HomePage({ online, system: initial, rentals, onNavigate, onOpenJ
           </div>
           {engines.length ? (
             <div className="stack">
-              {engines.map(([name, engine]) => (
-                <div className="row" key={name}>
-                  <span className={`status-dot ${engine.status === "ready" ? "good" : engine.status === "warming" ? "warn" : "bad"}`} />
-                  <span style={{ flex: 1 }}>{ENGINE_NAMES[name] ?? name}</span>
-                  <Badge tone={engine.status === "ready" ? "good" : engine.status === "warming" ? "warn" : "bad"}>{engine.status}</Badge>
-                </div>
-              ))}
+              {engines.map(([name, engine]) => {
+                // OpenVoice is optional: absent is not a fault.
+                const optional = name === "openvoice" && engine.status === "unavailable";
+                const tone = engine.status === "ready" ? "good" : engine.status === "warming" ? "warn" : optional ? undefined : "bad";
+                return (
+                  <div className="row" key={name}>
+                    <span className={`status-dot ${tone ?? ""}`} />
+                    <span style={{ flex: 1 }}>{ENGINE_NAMES[name] ?? name}</span>
+                    <Badge tone={tone}>{optional ? "not installed" : engine.status}</Badge>
+                  </div>
+                );
+              })}
               {system?.disk && (
                 <div style={{ marginTop: 8 }}>
                   <Meter label="Worker disk" value={system.disk.used_gib} max={system.disk.total_gib} unit=" GB" />

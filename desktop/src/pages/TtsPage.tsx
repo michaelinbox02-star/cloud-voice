@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { save } from "@tauri-apps/plugin-dialog";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import type { Job, Voice } from "../api";
-import { KOKORO_VOICES, listVoices, startTts, workerDownload, workerFetchArtifact } from "../api";
+import { KOKORO_VOICES, OPENVOICE_LANGUAGES, listVoices, startTts, workerDownload, workerFetchArtifact, workerSystem } from "../api";
 import { trackJob, useJobs } from "../jobStore";
 import { Waveform } from "../components/Waveform";
 import { engineLabel, formatSeconds, statusLabel } from "../format";
@@ -13,6 +13,10 @@ export function TtsPage({ online }: Props) {
   const [voices, setVoices] = useState<Voice[]>([]);
   const [text, setText] = useState("");
   const [ttsVoice, setTtsVoice] = useState("af_heart");
+  const [reader, setReader] = useState<"kokoro" | "openvoice">("kokoro");
+  const [language, setLanguage] = useState("EN");
+  const [accent, setAccent] = useState("EN-US");
+  const [openVoiceStatus, setOpenVoiceStatus] = useState<string | null>(null);
   const [speed, setSpeed] = useState(1);
   const [targetVoice, setTargetVoice] = useState("");
   const [format, setFormat] = useState<"wav" | "mp3" | "flac">("wav");
@@ -29,7 +33,18 @@ export function TtsPage({ online }: Props) {
     listVoices()
       .then((result) => setVoices(result.voices))
       .catch((problem) => setError(String(problem)));
+    workerSystem()
+      .then((info) => setOpenVoiceStatus(info.engines?.openvoice?.status ?? null))
+      .catch(() => setOpenVoiceStatus(null));
   }, [online]);
+
+  // OpenVoice clones onto a reference recording, so it needs a Seed-VC voice.
+  const cloneable = voices.filter((voice) => voice.engine !== "rvc" && voice.reference_audio);
+  useEffect(() => {
+    if (reader === "openvoice" && !cloneable.some((voice) => voice.id === targetVoice)) {
+      setTargetVoice(cloneable[0]?.id ?? "");
+    }
+  }, [reader, voices]);
 
   const jobs = useJobs();
   const job = jobs.find((entry) => entry.kind === "tts");
@@ -66,13 +81,19 @@ export function TtsPage({ online }: Props) {
     setError("");
     setArtifact(null);
     try {
-      const created = await startTts({
-        text,
-        voice_id: targetVoice || null,
-        tts_voice: ttsVoice,
-        speed,
-        output_format: format,
-      });
+      const created = await startTts(
+        reader === "openvoice"
+          ? {
+              text,
+              voice_id: targetVoice,
+              tts_engine: "openvoice",
+              language,
+              speaker: language === "EN" ? accent : undefined,
+              speed,
+              output_format: format,
+            }
+          : { text, voice_id: targetVoice || null, tts_voice: ttsVoice, speed, output_format: format },
+      );
       trackJob(created);
     } catch (problem) {
       setError(String(problem));
@@ -114,8 +135,20 @@ export function TtsPage({ online }: Props) {
       <div className="eyebrow">STUDIO</div>
       <h1>Text to speech</h1>
       <p className="lede">
-        Kokoro reads the text, then optionally passes the result through one of your voices so it sounds like them.
+        Kokoro reads English and more, and can pass the result through any of your voices. OpenVoice speaks six
+        languages directly in a cloned voice.
       </p>
+      <div className="seg" style={{ marginBottom: 18 }}>
+        <button className={reader === "kokoro" ? "on" : ""} onClick={() => setReader("kokoro")}>Kokoro reader</button>
+        <button
+          className={reader === "openvoice" ? "on" : ""}
+          disabled={openVoiceStatus === "unavailable"}
+          title={openVoiceStatus === "unavailable" ? "OpenVoice is not installed or not running on this worker" : undefined}
+          onClick={() => setReader("openvoice")}
+        >
+          OpenVoice · cloned, 6 languages
+        </button>
+      </div>
 
       <div className="columns">
         <section className="panel">
@@ -137,16 +170,39 @@ export function TtsPage({ online }: Props) {
             />
           </label>
           <div className="inline-row">
-            <label>
-              Reader voice
-              <select value={ttsVoice} onChange={(event) => setTtsVoice(event.target.value)}>
-                {KOKORO_VOICES.map((voice) => (
-                  <option key={voice.id} value={voice.id}>
-                    {voice.label}
-                  </option>
-                ))}
-              </select>
-            </label>
+            {reader === "openvoice" ? (
+              <>
+                <label>
+                  Language
+                  <select value={language} onChange={(event) => setLanguage(event.target.value)}>
+                    {OPENVOICE_LANGUAGES.map((entry) => (
+                      <option key={entry.id} value={entry.id}>{entry.label}</option>
+                    ))}
+                  </select>
+                </label>
+                {language === "EN" && (
+                  <label>
+                    Accent
+                    <select value={accent} onChange={(event) => setAccent(event.target.value)}>
+                      {OPENVOICE_LANGUAGES[0].speakers.map((entry) => (
+                        <option key={entry.id} value={entry.id}>{entry.label}</option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+              </>
+            ) : (
+              <label>
+                Reader voice
+                <select value={ttsVoice} onChange={(event) => setTtsVoice(event.target.value)}>
+                  {KOKORO_VOICES.map((voice) => (
+                    <option key={voice.id} value={voice.id}>
+                      {voice.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
             <label>
               Speed
               <input
@@ -166,14 +222,15 @@ export function TtsPage({ online }: Props) {
             <span className="step">2</span>
             <div>
               <h2>Voice</h2>
-              <p>Skip this to keep the plain Kokoro reader.</p>
+              <p>{reader === "openvoice" ? "Whose voice speaks the text. Uses its reference recording." : "Skip this to keep the plain Kokoro reader."}</p>
             </div>
           </div>
           <label>
-            Convert through
+            {reader === "openvoice" ? "Speak as" : "Convert through"}
             <select value={targetVoice} onChange={(event) => setTargetVoice(event.target.value)}>
-              <option value="">None · base speech</option>
-              {voices.map((voice) => (
+              {reader === "kokoro" && <option value="">None · base speech</option>}
+              {reader === "openvoice" && cloneable.length === 0 && <option value="">Add a Seed-VC voice first</option>}
+              {(reader === "openvoice" ? cloneable : voices).map((voice) => (
                 <option key={voice.id} value={voice.id}>
                   {voice.name} · {engineLabel(voice.engine)}
                 </option>
@@ -189,7 +246,11 @@ export function TtsPage({ online }: Props) {
             </select>
           </label>
           <div className="actions">
-            <button className="primary" disabled={busy || running || !text.trim()} onClick={() => void generate()}>
+            <button
+              className="primary"
+              disabled={busy || running || !text.trim() || (reader === "openvoice" && !targetVoice)}
+              onClick={() => void generate()}
+            >
               {running ? "Generating…" : busy ? "Starting…" : "Generate speech"}
             </button>
           </div>

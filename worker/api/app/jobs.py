@@ -119,6 +119,21 @@ def _convert_rvc(job: dict, voice: dict, params: dict, source: Path, target: Pat
     }
 
 
+def _convert_openvoice(voice: dict, params: dict, source: Path, target: Path) -> dict:
+    if not voice.get("reference_audio"):
+        raise RuntimeError("This voice has no reference audio on the worker.")
+    payload = {"input_path": str(source), "reference_path": voice["reference_audio"], "output_path": str(target)}
+    if params.get("tau") is not None:
+        payload["tau"] = params["tau"]
+    result = engines.openvoice_convert(payload)
+    return {
+        "inference_seconds": result.get("inference_seconds"),
+        "audio_seconds": result.get("audio_seconds"),
+        "realtime_factor": result.get("realtime_factor"),
+        "sample_rate": result.get("sample_rate"),
+    }
+
+
 def run_job(job_id: str) -> None:
     job = db.get_job(job_id)
     if job is None:
@@ -181,6 +196,8 @@ def _run_conversion(job: dict, params: dict, work: Path) -> dict:
     target = work / "output.wav"
     if job["engine"] == "rvc":
         metrics = _convert_rvc(job, voice, params, Path(job["input_path"]), target)
+    elif job["engine"] == "openvoice":
+        metrics = _convert_openvoice(voice, params, Path(job["input_path"]), target)
     else:
         if not voice.get("reference_audio"):
             raise RuntimeError("This voice has no reference audio on the worker.")
@@ -189,6 +206,32 @@ def _run_conversion(job: dict, params: dict, work: Path) -> dict:
 
 
 def _run_tts(job: dict, params: dict, work: Path) -> dict:
+    if params.get("tts_engine") == "openvoice":
+        voice = db.get_voice(params.get("voice_id") or "")
+        if voice is None or not voice.get("reference_audio"):
+            raise RuntimeError("The selected voice no longer has a reference recording.")
+        output = work / "output.wav"
+        payload = {
+            "text": params.get("text", ""),
+            "reference_path": voice["reference_audio"],
+            "output_path": str(output),
+            "language": params.get("language", "EN"),
+            "speed": params.get("speed", 1.0),
+        }
+        for optional in ("speaker", "tau"):
+            if params.get(optional) is not None:
+                payload[optional] = params[optional]
+        result = engines.openvoice_speech(payload)
+        return {
+            "output_path": str(output),
+            "synthesis_seconds": result.get("synthesis_seconds"),
+            "inference_seconds": result.get("inference_seconds"),
+            "audio_seconds": result.get("audio_seconds"),
+            "realtime_factor": result.get("realtime_factor"),
+            "characters": result.get("characters"),
+            "engine": "openvoice",
+            "language": result.get("language"),
+        }
     base = work / "speech.wav"
     result = engines.tts_speech(
         {

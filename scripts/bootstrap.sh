@@ -74,7 +74,7 @@ report_health() {
 
   # Startup tasks perform the first load. These requests also retry a failed load
   # after the API is reachable, without making provisioning wait for downloads.
-  for engine in seed-vc rvc tts; do
+  for engine in seed-vc rvc tts openvoice; do
     nohup curl --silent --fail --max-time 1800 \
       -H "Authorization: Bearer ${api_token}" \
       -X POST "http://127.0.0.1:8765/v1/engines/${engine}/warmup" \

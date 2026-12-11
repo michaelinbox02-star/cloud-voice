@@ -86,6 +86,23 @@ services:
       - tts_models:/opt/tts/models
       - tts_cache:/root/.cache/huggingface
 
+  # Optional: start with `--profile openvoice` (see docs). Fast conversion and
+  # cloned speech in six languages from any reference-based voice.
+  openvoice:
+    profiles: ["openvoice"]
+    build:
+      context: ./openvoice
+      args:
+        TORCH_VERSION: ${TORCH_VERSION:-2.4.0}
+        TORCH_INDEX_URL: ${TORCH_INDEX_URL:-https://download.pytorch.org/whl/cu121}
+    restart: unless-stopped
+    gpus: all
+    env_file:
+      - ../.env
+    volumes:
+      - voice_data:/data
+      - openvoice_models:/opt/openvoice/models
+
 volumes:
   voice_data:
   seed_checkpoints:
@@ -95,3 +112,4 @@ volumes:
   rvc_cache:
   tts_models:
   tts_cache:
+  openvoice_models:

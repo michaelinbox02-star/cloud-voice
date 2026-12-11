@@ -258,6 +258,7 @@ def supervise(root: Path) -> int:
     base_env["CLOUD_VOICE_SEED_URL"] = "http://127.0.0.1:8790"
     base_env["CLOUD_VOICE_RVC_URL"] = "http://127.0.0.1:8792"
     base_env["CLOUD_VOICE_TTS_URL"] = "http://127.0.0.1:8793"
+    base_env["CLOUD_VOICE_OPENVOICE_URL"] = "http://127.0.0.1:8794"
     base_env["CLOUD_VOICE_SUPERVISOR_STATUS"] = str(status_file)
     base_env["PATH"] = runtime["bin"] + os.pathsep + base_env.get("PATH", "")
     Path(runtime["data_root"]).mkdir(parents=True, exist_ok=True)

@@ -200,7 +200,26 @@ export type TtsDraft = {
   lang_code?: string;
   speed?: number;
   output_format?: string;
+  /** "kokoro" (default) or "openvoice": cloned speech in six languages. */
+  tts_engine?: "kokoro" | "openvoice";
+  language?: string;
+  speaker?: string;
 };
+
+export const OPENVOICE_LANGUAGES = [
+  { id: "EN", label: "English", speakers: [
+    { id: "EN-US", label: "American" },
+    { id: "EN-BR", label: "British" },
+    { id: "EN_INDIA", label: "Indian" },
+    { id: "EN-AU", label: "Australian" },
+    { id: "EN-Default", label: "Neutral" },
+  ] },
+  { id: "ES", label: "Spanish", speakers: [] },
+  { id: "FR", label: "French", speakers: [] },
+  { id: "ZH", label: "Chinese", speakers: [] },
+  { id: "JP", label: "Japanese", speakers: [] },
+  { id: "KR", label: "Korean", speakers: [] },
+];
 
 export const startTts = (draft: TtsDraft) => invoke<Job>("start_tts", { draft });
 

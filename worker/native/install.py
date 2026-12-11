@@ -37,20 +37,28 @@ WINDOWS = os.name == "nt"
 REPO_DIR = Path(__file__).resolve().parents[2]
 WORKER_DIR = REPO_DIR / "worker"
 
-PORTS = {"api": 8765, "seed": 8790, "realtime": 8791, "rvc": 8792, "tts": 8793}
-ENGINE_ORDER = ["api", "tts", "seed", "realtime", "rvc"]
+PORTS = {"api": 8765, "seed": 8790, "realtime": 8791, "rvc": 8792, "tts": 8793, "openvoice": 8794}
+ENGINE_ORDER = ["api", "tts", "seed", "realtime", "rvc", "openvoice"]
+# Engines whose failure to install is reported but does not fail the install:
+# the rest of the worker is fully usable without them.
+OPTIONAL = {"openvoice"}
 
 # Upstream sources, pinned to the revisions the Docker images use.
 UPSTREAM = {
     "seed": ("Plachtaa", "seed-vc", "51383efd921027683c89e5348211d93ff12ac2a8"),
     "realtime": ("jiaheguo521", "seed-vc-realtime", "58d0ca372cc76f60a798d9f84611f053f9029f3a"),
     "rvc": ("RVC-Project", "Retrieval-based-Voice-Conversion-WebUI", "81eed5e8f68b6bed1789f682fe78cdd324495afc"),
+    "openvoice": ("myshell-ai", "OpenVoice", "74a1d147b17a8c3092dd5430504bd83ef6c7eb23"),
+}
+# Further upstream trees unpacked inside an engine's folder.
+EXTRA_SOURCES = {
+    "openvoice": [("myshell-ai", "MeloTTS", "209145371cff8fc3bd60d7be902ea69cbdb7965a", "MeloTTS")],
 }
 # Folders inside an upstream tree that hold downloaded models or training runs.
 # They survive a source upgrade.
 PRESERVED = ("checkpoints", "assets", "logs", ".hf", "pretrained_models")
 
-PYTHON = {"api": "3.12", "tts": "3.11", "seed": "3.11", "realtime": "3.11", "rvc": "3.12"}
+PYTHON = {"api": "3.12", "tts": "3.11", "seed": "3.11", "realtime": "3.11", "rvc": "3.12", "openvoice": "3.10"}
 
 
 def log(message: str) -> None:
@@ -135,7 +143,7 @@ def torch_spec(engine: str, variant: str) -> tuple[list[str], str] | None:
     if engine == "api":
         return None
     if engine == "tts" or variant == "cpu":
-        version = "2.4.0" if PYTHON[engine] == "3.11" else "2.7.1"
+        version = "2.7.1" if PYTHON[engine] == "3.12" else "2.4.0"
         return [f"torch=={version}", f"torchaudio=={version}"], "https://download.pytorch.org/whl/cpu"
     if engine == "rvc":
         rvc_variant = "cu128" if variant == "cu128" else "cu118"
@@ -174,21 +182,14 @@ def install_source(root: Path, engine: str) -> Path:
     marker = target / ".cloud-voice-source"
     if marker.is_file() and marker.read_text().strip() == revision:
         log(f"{engine}: upstream {name}@{revision[:8]} already unpacked")
+        install_extra_sources(root, engine, target)
         return target
     archive = root / "cache" / "sources" / f"{name}-{revision}.zip"
     if not archive.is_file():
         log(f"{engine}: downloading {owner}/{name}@{revision[:8]}")
         download(f"https://codeload.github.com/{owner}/{name}/zip/{revision}", archive)
     staging = Path(tempfile.mkdtemp(prefix=f"{engine}-", dir=root / "engines"))
-    with zipfile.ZipFile(archive) as bundle:
-        for member in bundle.namelist():
-            # Archives produced by codeload have a single top folder; reject any
-            # entry that would land outside the staging folder.
-            resolved = (staging / member).resolve()
-            if not resolved.is_relative_to(staging.resolve()):
-                fail(f"Unsafe path in {archive.name}: {member}")
-        bundle.extractall(staging)
-    unpacked = next(path for path in staging.iterdir() if path.is_dir())
+    unpacked = extract(archive, staging)
     if target.exists():
         for keep in PRESERVED:
             if (target / keep).exists():
@@ -201,7 +202,39 @@ def install_source(root: Path, engine: str) -> Path:
     if engine == "realtime":
         run([sys.executable, WORKER_DIR / "realtime" / "patch_upstream.py", target])
     (target / ".cloud-voice-source").write_text(revision)
+    install_extra_sources(root, engine, target)
     return target
+
+
+def extract(archive: Path, staging: Path) -> Path:
+    """Unpack a codeload archive and return its single top folder."""
+    with zipfile.ZipFile(archive) as bundle:
+        for member in bundle.namelist():
+            # Reject any entry that would land outside the staging folder.
+            resolved = (staging / member).resolve()
+            if not resolved.is_relative_to(staging.resolve()):
+                fail(f"Unsafe path in {archive.name}: {member}")
+        bundle.extractall(staging)
+    return next(path for path in staging.iterdir() if path.is_dir())
+
+
+def install_extra_sources(root: Path, engine: str, target: Path) -> None:
+    for owner, name, revision, folder in EXTRA_SOURCES.get(engine, []):
+        destination = target / folder
+        marker = destination / ".cloud-voice-source"
+        if marker.is_file() and marker.read_text().strip() == revision:
+            continue
+        archive = root / "cache" / "sources" / f"{name}-{revision}.zip"
+        if not archive.is_file():
+            log(f"{engine}: downloading {owner}/{name}@{revision[:8]}")
+            download(f"https://codeload.github.com/{owner}/{name}/zip/{revision}", archive)
+        staging = Path(tempfile.mkdtemp(prefix=f"{engine}-{folder}-", dir=root / "engines"))
+        unpacked = extract(archive, staging)
+        if destination.exists():
+            shutil.rmtree(destination)
+        shutil.move(str(unpacked), str(destination))
+        shutil.rmtree(staging, ignore_errors=True)
+        marker.write_text(revision)
 
 
 def copy_service_files(engine: str, target: Path) -> None:
@@ -241,6 +274,59 @@ def venv_python(root: Path, engine: str) -> Path:
     return base / "Scripts" / "python.exe" if WINDOWS else base / "bin" / "python"
 
 
+def concrete_python(root: Path, version: str) -> Path | None:
+    """The newest installed "cpython-3.12.16-..." folder (never a version link)."""
+    pattern = re.compile(rf"^cpython-{re.escape(version)}\.(\d+)-")
+    candidates = []
+    if (root / "python").is_dir():
+        for folder in (root / "python").iterdir():
+            match = pattern.match(folder.name)
+            if match and folder.is_dir() and not folder.is_symlink() and not folder.is_junction():
+                candidates.append((int(match.group(1)), folder))
+    return max(candidates)[1] if candidates else None
+
+
+def managed_python(root: Path, uv: Path, version: str) -> Path:
+    run([uv, "python", "install", version], env=uv_env(root))
+    folder = concrete_python(root, version)
+    if folder is None:
+        fail(f"uv did not install Python {version} under {root / 'python'}")
+    return folder / "python.exe" if WINDOWS else folder / "bin" / f"python{version}"
+
+
+def pin_environment(root: Path, engine: str) -> None:
+    """Point a venv at the concrete interpreter folder.
+
+    uv keeps "cpython-3.12-..." links that follow patch upgrades. They can
+    disappear (seen on Windows), taking any venv built on one down with them,
+    so venvs always refer to the folder that actually holds the interpreter.
+    """
+    version = PYTHON[engine]
+    folder = concrete_python(root, version)
+    env_dir = root / "envs" / engine
+    config = env_dir / "pyvenv.cfg"
+    if folder is None or not config.is_file():
+        return
+    home = folder if WINDOWS else folder / "bin"
+    lines = [f"home = {home}" if line.startswith("home =") else line for line in config.read_text().splitlines()]
+    config.write_text("\n".join(lines) + "\n")
+    if not WINDOWS:
+        for name in ("python", "python3", f"python{version}"):
+            link = env_dir / "bin" / name
+            if link.is_symlink():
+                link.unlink()
+                link.symlink_to(folder / "bin" / f"python{version}")
+
+
+def environment_works(python: Path) -> bool:
+    if not python.is_file():
+        return False
+    try:
+        return subprocess.run([python, "-c", "import sys"], capture_output=True, timeout=60).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
 def requirement_files(engine: str, variant: str) -> list[Path]:
     folder = WORKER_DIR / engine
     files = [folder / "requirements.txt"]
@@ -259,12 +345,28 @@ def install_packages(root: Path, uv: Path, engine: str, variant: str) -> None:
         ).encode()
     ).hexdigest()
     marker = root / "envs" / engine / ".cloud-voice-packages"
+    config = root / "envs" / engine / "pyvenv.cfg"
+    # Environments made by earlier installers with `uv venv` carry uv's launcher,
+    # which breaks when uv's version link goes away: rebuild those once.
+    built_by_uv = config.is_file() and any(line.startswith("uv =") for line in config.read_text().splitlines())
+    pin_environment(root, engine)
+    if python.is_file() and (built_by_uv or not environment_works(python)):
+        log(f"{engine}: rebuilding its Python environment")
+        shutil.rmtree(root / "envs" / engine)
     if python.is_file() and marker.is_file() and marker.read_text().strip() == fingerprint:
         log(f"{engine}: packages already installed")
         return
     env = uv_env(root)
     if not python.is_file():
-        run([uv, "venv", "--seed", "--python", PYTHON[engine], root / "envs" / engine], env=env)
+        # The standard venv module, run from the concrete interpreter: uv's own
+        # Windows launcher hard-codes the interpreter path (a version link),
+        # while CPython's launcher reads pyvenv.cfg, which stays correct.
+        interpreter = managed_python(root, uv, PYTHON[engine])
+        run([interpreter, "-m", "venv", root / "envs" / engine], env=env)
+        pin_environment(root, engine)
+        # What `uv venv --seed` used to provide. Some engines (librosa 0.9)
+        # still import pkg_resources, which setuptools 81 removed.
+        run([uv, "pip", "install", "--python", python, "setuptools<81", "wheel"], env=env)
     if spec:
         packages, index = spec
         run([uv, "pip", "install", "--python", python, *packages, "--index-url", index], env=env)
@@ -380,6 +482,10 @@ def engine_definition(root: Path, engine: str, cuda: dict) -> dict:
     elif engine == "rvc":
         env["HF_HOME"] = str(home / ".hf")
         env["OPENBLAS_NUM_THREADS"] = "1"
+    elif engine == "openvoice":
+        env["HF_HOME"] = str(models / "openvoice")
+        # g2p_en fetches its NLTK data on first use; keep it with the models.
+        env["NLTK_DATA"] = str(models / "nltk")
     else:
         env["HF_HOME"] = str(models / engine)
     module = "app.main:app" if engine == "api" else "service:app"
@@ -441,14 +547,17 @@ def main() -> None:
         engines.insert(0, "api")
     engines = [name for name in ENGINE_ORDER if name in engines]
     if args.cuda == "cpu" and any(name in engines for name in ("seed", "realtime", "rvc")):
-        fail("Seed-VC, realtime and RVC need an NVIDIA GPU; --cuda cpu only supports api and tts.")
+        fail("Seed-VC, realtime and RVC need an NVIDIA GPU; --cuda cpu supports api, tts and openvoice.")
 
     for folder in ("bin", "cache", "engines", "envs", "logs", "models", "data", "python"):
         (root / folder).mkdir(parents=True, exist_ok=True)
     free_gib = shutil.disk_usage(root).free / 1024**3
     log(f"Install folder: {root} ({free_gib:.0f} GiB free)")
     log(f"System: {platform.system()} {platform.release()} {platform.machine()}; engines: {', '.join(engines)}")
-    needed = 8 + 9 * sum(name in engines for name in ("seed", "realtime", "rvc")) + 3 * ("tts" in engines)
+    # Only engines that are not installed yet need room; an update reuses space.
+    fresh = [name for name in engines if not (root / "envs" / name / ".cloud-voice-packages").is_file()]
+    sizes = {"api": 1, "tts": 3, "seed": 9, "realtime": 9, "rvc": 9, "openvoice": 5}
+    needed = 2 + sum(sizes[name] for name in fresh)
     if free_gib < needed:
         fail(f"Not enough free space: about {needed} GiB is needed, {free_gib:.0f} GiB is free.")
 
@@ -457,11 +566,19 @@ def main() -> None:
     cuda = detect_cuda(args.cuda)
     linux_system_packages()
 
+    skipped: list[str] = []
     for index, engine in enumerate(engines, start=2):
         step(f"[{index}/{total}] Installing {engine} (Python {PYTHON[engine]})")
-        home = install_source(root, engine)
-        copy_service_files(engine, home)
-        install_packages(root, uv, engine, cuda["variant"])
+        try:
+            home = install_source(root, engine)
+            copy_service_files(engine, home)
+            install_packages(root, uv, engine, cuda["variant"])
+        except SystemExit:
+            if engine not in OPTIONAL:
+                raise
+            log(f"Note: the optional {engine} engine could not be installed; everything else continues without it.")
+            skipped.append(engine)
+    engines = [engine for engine in engines if engine not in skipped]
 
     step(f"[{total - 1}/{total}] Tools and access tokens")
     ensure_ffmpeg(root)

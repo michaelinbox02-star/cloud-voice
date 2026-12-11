@@ -203,7 +203,12 @@ def health() -> dict:
 @app.get("/v1/system", dependencies=[Depends(require_token)])
 def system() -> dict:
     statuses: dict[str, dict] = {}
-    for name, probe in (("seed-vc", engines.seed_health), ("rvc", engines.rvc_health), ("tts", engines.tts_health)):
+    for name, probe in (
+        ("seed-vc", engines.seed_health),
+        ("rvc", engines.rvc_health),
+        ("tts", engines.tts_health),
+        ("openvoice", engines.openvoice_health),
+    ):
         try:
             status = probe()
             if status.get("status") not in {"ready", "warming", "unavailable"}:
@@ -243,6 +248,14 @@ def warmup_seed() -> dict:
 def warmup_rvc() -> dict:
     try:
         return engines.rvc_warmup()
+    except engines.EngineError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+
+
+@app.post("/v1/engines/openvoice/warmup", dependencies=[Depends(require_token)])
+def warmup_openvoice() -> dict:
+    try:
+        return engines.openvoice_warmup()
     except engines.EngineError as error:
         raise HTTPException(status_code=503, detail=str(error)) from error
 
@@ -393,7 +406,14 @@ def create_conversion(
         raise HTTPException(status_code=400, detail="output_format must be wav, mp3, or flac.")
     parsed["output_format"] = output_format
 
-    job = db.create_job(kind="convert", engine=voice["engine"], lane="gpu", voice_id=voice_id, params=parsed)
+    # OpenVoice works from a reference clip, so any reference-based voice can
+    # use it; otherwise the voice's own engine decides.
+    job_engine = voice["engine"]
+    if engine == "openvoice":
+        if not voice.get("reference_audio"):
+            raise HTTPException(status_code=400, detail="OpenVoice needs a voice with a reference recording (not an RVC model).")
+        job_engine = "openvoice"
+    job = db.create_job(kind="convert", engine=job_engine, lane="gpu", voice_id=voice_id, params=parsed)
     suffix = Path(source.filename or "source.wav").suffix.lower()
     destination = config.UPLOADS_DIR / job["id"] / f"source{suffix}"
     save_upload(source, destination)
@@ -448,6 +468,15 @@ class TtsRequest(BaseModel):
     speed: float = 1.0
     output_format: str = "wav"
     diffusion_steps: int | None = None
+    # "kokoro" (default) or "openvoice": MeloTTS in six languages, cloned onto
+    # the voice's reference recording.
+    tts_engine: str = "kokoro"
+    language: str = "EN"
+    speaker: str | None = None
+    tau: float | None = None
+
+
+OPENVOICE_LANGUAGES = {"EN", "ES", "FR", "ZH", "JP", "KR"}
 
 
 @app.post("/v1/tts", dependencies=[Depends(require_token)], status_code=202)
@@ -455,13 +484,23 @@ def create_tts(request: TtsRequest) -> dict:
     if not request.text.strip():
         raise HTTPException(status_code=400, detail="Text is required.")
     params = request.model_dump()
+    voice = None
     if request.voice_id:
         voice = db.get_voice(request.voice_id)
         if voice is None:
             raise HTTPException(status_code=404, detail="Voice not found.")
+    if request.tts_engine not in {"kokoro", "openvoice"}:
+        raise HTTPException(status_code=400, detail="tts_engine must be kokoro or openvoice.")
+    if request.tts_engine == "openvoice":
+        if voice is None or not voice.get("reference_audio"):
+            raise HTTPException(status_code=400, detail="OpenVoice speech needs a voice with a reference recording.")
+        if request.language not in OPENVOICE_LANGUAGES:
+            raise HTTPException(status_code=400, detail="language must be one of EN, ES, FR, ZH, JP, KR.")
+    if str(request.output_format).lower() not in {"wav", "mp3", "flac"}:
+        raise HTTPException(status_code=400, detail="output_format must be wav, mp3, or flac.")
     job = db.create_job(
         kind="tts",
-        engine="tts",
+        engine="openvoice" if request.tts_engine == "openvoice" else "tts",
         lane="gpu" if request.voice_id else "cpu",
         voice_id=request.voice_id,
         params={k: v for k, v in params.items() if v is not None},

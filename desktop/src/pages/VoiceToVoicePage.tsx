@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import type { Job, Voice } from "../api";
-import { listVoices, stagePreview, startConversion, workerDownload, workerFetchArtifact } from "../api";
+import { listVoices, stagePreview, startConversion, workerDownload, workerFetchArtifact, workerSystem } from "../api";
 import { trackJob, useJobs } from "../jobStore";
 import { Waveform } from "../components/Waveform";
 import { engineLabel, formatSeconds, statusLabel } from "../format";
@@ -19,6 +19,7 @@ type Settings = {
   index_rate: number;
   protect: number;
   output_format: "wav" | "flac" | "mp3";
+  tau: number;
 };
 
 const defaults: Settings = {
@@ -31,6 +32,7 @@ const defaults: Settings = {
   index_rate: 0.75,
   protect: 0.33,
   output_format: "wav",
+  tau: 0.3,
 };
 
 export function VoiceToVoicePage({ online }: Props) {
@@ -39,6 +41,16 @@ export function VoiceToVoicePage({ online }: Props) {
   const [sourcePath, setSourcePath] = useState("");
   const [previewPath, setPreviewPath] = useState<string | null>(null);
   const [settings, setSettings] = useState<Settings>(defaults);
+  // Reference-based voices can run through Seed-VC (studio quality) or
+  // OpenVoice (seconds, no diffusion).
+  const [quality, setQuality] = useState<"seed-vc" | "openvoice">("seed-vc");
+  const [openVoiceStatus, setOpenVoiceStatus] = useState<string | null>(null);
+  useEffect(() => {
+    if (!online) return;
+    workerSystem()
+      .then((info) => setOpenVoiceStatus(info.engines?.openvoice?.status ?? null))
+      .catch(() => setOpenVoiceStatus(null));
+  }, [online]);
   const [advanced, setAdvanced] = useState(false);
   const [artifact, setArtifact] = useState<string | null>(null);
   const [error, setError] = useState("");
@@ -112,7 +124,10 @@ export function VoiceToVoicePage({ online }: Props) {
     setError("");
     setArtifact(null);
     try {
-      const params = selectedVoice.engine === "rvc"
+      const useOpenVoice = selectedVoice.engine !== "rvc" && quality === "openvoice";
+      const params = useOpenVoice
+        ? { output_format: settings.output_format, tau: settings.tau }
+        : selectedVoice.engine === "rvc"
         ? {
             output_format: settings.output_format,
             pitch: settings.pitch,
@@ -129,7 +144,7 @@ export function VoiceToVoicePage({ online }: Props) {
           };
       const created = await startConversion({
         voiceId,
-        engine: selectedVoice.engine,
+        engine: useOpenVoice ? "openvoice" : selectedVoice.engine,
         sourcePath,
         params: JSON.stringify(params),
       });
@@ -208,6 +223,28 @@ export function VoiceToVoicePage({ online }: Props) {
               </option>
             ))}
           </select>
+          {selectedVoice && selectedVoice.engine !== "rvc" && (
+            <div style={{ margin: "12px 0" }}>
+              <div className="seg">
+                <button className={quality === "seed-vc" ? "on" : ""} onClick={() => setQuality("seed-vc")}>Studio · Seed-VC</button>
+                <button
+                  className={quality === "openvoice" ? "on" : ""}
+                  disabled={openVoiceStatus === "unavailable"}
+                  title={openVoiceStatus === "unavailable" ? "OpenVoice is not installed or not running on this worker" : undefined}
+                  onClick={() => setQuality("openvoice")}
+                >
+                  Fast · OpenVoice
+                </button>
+              </div>
+              <p className="hint" style={{ margin: "6px 0 0" }}>
+                {quality === "openvoice"
+                  ? "Copies the voice's tone colour in seconds. Great for drafts and long files; Seed-VC sounds closer."
+                  : openVoiceStatus === "unavailable"
+                    ? "Seed-VC gives the closest match. OpenVoice (fast) is not available on this worker."
+                    : "Seed-VC gives the closest match. Switch to OpenVoice for near-instant results."}
+              </p>
+            </div>
+          )}
           <div className="inline-row">
             <label>
               Export format
@@ -227,7 +264,17 @@ export function VoiceToVoicePage({ online }: Props) {
           </button>
           {advanced && (
             <div className="advanced">
-              {selectedVoice?.engine === "rvc" ? (
+              {selectedVoice?.engine !== "rvc" && quality === "openvoice" ? (
+                <Slider
+                  label="Strength"
+                  hint="How far the timbre moves towards the target voice"
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  value={settings.tau}
+                  onChange={(value) => setSettings({ ...settings, tau: value })}
+                />
+              ) : selectedVoice?.engine === "rvc" ? (
                 <>
                   <Slider
                     label="Pitch shift"
