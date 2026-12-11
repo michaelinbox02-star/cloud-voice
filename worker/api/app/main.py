@@ -150,6 +150,45 @@ def save_upload(
     return written
 
 
+# Last time someone asked the worker to do real work. Status polling (GET) does
+# not count, so a dashboard left open does not keep a rented GPU "busy".
+_last_work = time.time()
+
+
+@app.middleware("http")
+async def track_work(request, call_next):
+    global _last_work
+    if request.method != "GET":
+        _last_work = time.time()
+    return await call_next(request)
+
+
+def realtime_active() -> bool:
+    try:
+        reported = json.loads((config.DATA_ROOT / "realtime-health.json").read_text())
+        return time.time() - float(reported["updated_at"]) <= 10 and bool(reported.get("active_session"))
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+@app.get("/v1/activity", dependencies=[Depends(require_token)])
+def activity() -> dict:
+    """What an idle auto-stop needs: is anything running, and since when idle."""
+    active_jobs = db.query_one("SELECT COUNT(*) AS n FROM jobs WHERE status IN ('queued', 'running')")
+    jobs_busy = bool(active_jobs and active_jobs["n"])
+    live = realtime_active()
+    busy = jobs_busy or live
+    global _last_work
+    if busy:
+        _last_work = time.time()
+    return {
+        "busy": busy,
+        "jobs_active": jobs_busy,
+        "realtime_active": live,
+        "idle_seconds": 0 if busy else round(time.time() - _last_work),
+    }
+
+
 @app.get("/v1/health", dependencies=[Depends(require_token)])
 def health() -> dict:
     gpus = gpu_info()

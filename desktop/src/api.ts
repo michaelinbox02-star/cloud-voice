@@ -15,6 +15,15 @@ export type Gpu = {
   driver: string;
   memory_total_mib: string;
   memory_used_mib: string;
+  utilization_percent?: number | null;
+  temperature_c?: number | null;
+  power_watts?: number | null;
+};
+
+export type RuntimeInfo = {
+  kind: "docker" | "native" | string;
+  platform: string;
+  processes?: { name: string; running: boolean; uptime_seconds: number; restarts: number; last_exit: number | null }[];
 };
 
 export type Disk = { total_gib: number; used_gib: number; free_gib: number };
@@ -35,6 +44,7 @@ export type SystemInfo = {
   disk: Disk;
   engines: Record<string, EngineHealth>;
   voices: number;
+  runtime?: RuntimeInfo;
 };
 
 export type Voice = {
@@ -106,7 +116,15 @@ export type DeployStatus = {
   log: string;
   release: string;
 };
-export const deployStart = (input: ServerInput) => invoke<void>("deploy_start", { input });
+export type WorkerRuntime = "auto" | "docker" | "native";
+export const deployStart = (input: ServerInput, runtime: WorkerRuntime = "auto") =>
+  invoke<void>("deploy_start", { input, runtime });
+export const probeSsh = (input: ServerInput) => invoke<string>("probe_ssh", { input });
+export const workerRemoteState = (input: ServerInput) =>
+  invoke<"missing" | "running" | "stopped">("worker_remote_state", { input });
+export const autoBackup = (tag: string) => invoke<string>("auto_backup", { tag });
+export const latestAutoBackup = () => invoke<string | null>("latest_auto_backup");
+export const appExit = (stopRentals: boolean) => invoke<void>("app_exit", { stopRentals });
 export const deployReattach = (input: ServerInput) => invoke<void>("deploy_reattach", { input });
 export const deployStatus = () => invoke<DeployStatus | null>("deploy_status");
 export const connectWorker = (input: ServerInput) => invoke<SystemInfo>("connect_worker", { input });
@@ -247,6 +265,8 @@ export const forgetHostKey = (host: string, port: number) => invoke<void>("forge
 
 export type VastAccount = { linked: boolean; credit: number | null; balance: number | null };
 
+export type RentalMode = "container" | "vm";
+
 export type OfferFilters = {
   gpuName?: string;
   minGpuRamGb?: number;
@@ -255,6 +275,7 @@ export type OfferFilters = {
   minDownloadMbps?: number;
   minDiskGb?: number;
   limit?: number;
+  mode?: RentalMode;
 };
 
 export type VastOffer = {
@@ -270,31 +291,61 @@ export type VastOffer = {
   cudaMax: number | null;
   location: string | null;
   dlperf: number | null;
+  dlperfPerDollar: number | null;
+  computeCap: number | null;
+  driverVersion: string | null;
+  cpuRamGb: number | null;
+  storageCost: number | null;
+  downloadCost: number | null;
+  directPorts: number | null;
+  staticIp: boolean | null;
 };
+
+export type SshEndpoint = { host: string; port: number; kind: "direct" | "proxy" };
 
 export type VastInstance = {
   id: number;
   label: string | null;
   ours: boolean;
   status: string;
+  intendedStatus: string | null;
   statusMessage: string | null;
   gpuName: string | null;
   numGpus: number;
+  gpuRamGb: number | null;
   pricePerHour: number | null;
+  startDate: number | null;
+  diskGb: number | null;
+  gpuUtilization: number | null;
+  location: string | null;
+  image: string | null;
+  isVm: boolean;
+  endpoints: SshEndpoint[];
   sshHost: string | null;
   sshPort: number | null;
   keyPath: string | null;
 };
 
+export type GuardSettings = { idleMinutes: number; budgetUsd: number };
+
 export const vastLinkKey = (key: string) => invoke<VastAccount>("vast_link_key", { key });
 export const vastUnlinkKey = () => invoke<void>("vast_unlink_key");
 export const vastAccount = () => invoke<VastAccount>("vast_account");
 export const vastSearchOffers = (filters: OfferFilters) => invoke<VastOffer[]>("vast_search_offers", { filters });
-export const vastRent = (offerId: number, diskGb?: number) =>
-  invoke<{ instanceId: number; keyPath: string }>("vast_rent", { offerId, diskGb: diskGb ?? null });
+export const vastRent = (offerId: number, diskGb: number | undefined, mode: RentalMode) =>
+  invoke<{ instanceId: number; keyPath: string; mode: RentalMode }>("vast_rent", {
+    offerId,
+    diskGb: diskGb ?? null,
+    mode,
+  });
 export const vastInstances = () => invoke<VastInstance[]>("vast_instances");
 export const vastInstanceAction = (instanceId: number, action: "start" | "stop" | "destroy") =>
   invoke<void>("vast_instance_action", { instanceId, action });
+export const vastInstanceLogs = (instanceId: number) => invoke<string>("vast_instance_logs", { instanceId });
+export const vastAttachKey = (instanceId: number) => invoke<string>("vast_attach_key", { instanceId });
+export const vastGuardGet = () => invoke<GuardSettings>("vast_guard_get");
+export const vastGuardSet = (settings: GuardSettings) => invoke<void>("vast_guard_set", { settings });
+export const vastSetActive = (instanceId: number | null) => invoke<void>("vast_set_active", { instanceId });
 
 // ---------- Local (WSL2) worker ----------
 

@@ -15,7 +15,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 use worker::{Connection, Tunnel};
 
 /// Worker revision the installer checks out. Bump after every worker change.
@@ -46,6 +46,13 @@ pub(crate) struct AppState {
     local_keepalive: Mutex<Option<local::KeepAlive>>,
     /// The SSH installation being followed, if any.
     deploy: Mutex<Option<DeployProcess>>,
+    /// The Vast.ai rental the app is working with, watched by the cost guard.
+    pub(crate) active_rental: Mutex<Option<u64>>,
+    /// This app's rentals that were running at the last check; quitting with
+    /// any of them still billing asks the user first.
+    pub(crate) running_rentals: Mutex<Vec<u64>>,
+    /// When the quit warning was last shown; a second close goes through.
+    close_prompted: Mutex<Option<std::time::Instant>>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -240,22 +247,41 @@ fn spawn_follow(app: &tauri::AppHandle, input: &ServerInput, remote: &str, appen
 
 /// Server-side install: check out the pinned revision, start the installer
 /// under nohup (once), then follow its log.
-fn deploy_script(repository: &str, release: &str) -> String {
+fn deploy_script(repository: &str, release: &str, runtime: &str) -> String {
     format!(
-        "set -eu; if [ ! -d \"$HOME/cloud-voice/.git\" ]; then git clone --quiet '{repository}' \"$HOME/cloud-voice\"; fi; \
+        "set -eu; if ! command -v git >/dev/null 2>&1; then echo 'Installing git...'; \
+if [ \"$(id -u)\" -eq 0 ]; then apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git ca-certificates curl >/dev/null; \
+else sudo -n apt-get update -qq && sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git ca-certificates curl >/dev/null; fi; fi; \
+if [ ! -d \"$HOME/cloud-voice/.git\" ]; then git clone --quiet '{repository}' \"$HOME/cloud-voice\"; fi; \
 cd \"$HOME/cloud-voice\"; git fetch --quiet origin; git checkout --detach {release} >/dev/null 2>&1; \
 if [ ! -f \"$HOME/cloud-voice-install.exit\" ] && kill -0 \"$(cat \"$HOME/cloud-voice-install.pid\" 2>/dev/null || echo none)\" 2>/dev/null; then echo 'An installation is already running on this server; following it.'; else \
 rm -f \"$HOME/cloud-voice-install.exit\"; echo \"Worker revision $(git rev-parse --short HEAD)\" > \"$HOME/cloud-voice-install.log\"; \
-nohup bash -c 'echo $$ > \"$HOME/cloud-voice-install.pid\"; cd \"$HOME/cloud-voice\" && bash scripts/bootstrap.sh; echo $? > \"$HOME/cloud-voice-install.exit\"' >> \"$HOME/cloud-voice-install.log\" 2>&1 < /dev/null & sleep 1; fi; \
+nohup bash -c 'echo $$ > \"$HOME/cloud-voice-install.pid\"; cd \"$HOME/cloud-voice\" && CLOUD_VOICE_RUNTIME={runtime} bash scripts/bootstrap.sh; echo $? > \"$HOME/cloud-voice-install.exit\"' >> \"$HOME/cloud-voice-install.log\" 2>&1 < /dev/null & sleep 1; fi; \
 {FOLLOW_INSTALL}",
         repository = repository,
         release = release,
+        runtime = runtime,
     )
+}
+
+/// "docker" or "native" force a runtime; anything else lets bootstrap.sh
+/// decide (native inside containers, Docker elsewhere).
+fn runtime_choice(runtime: Option<&str>) -> &'static str {
+    match runtime {
+        Some("docker") => "docker",
+        Some("native") => "native",
+        _ => "auto",
+    }
 }
 
 /// Start the worker installer on the server and follow its log.
 #[tauri::command(async)]
-fn deploy_start(app: tauri::AppHandle, state: tauri::State<'_, AppState>, input: ServerInput) -> Result<(), String> {
+fn deploy_start(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    input: ServerInput,
+    runtime: Option<String>,
+) -> Result<(), String> {
     validate(&input)?;
     let mut guard = state.deploy.lock().unwrap();
     if let Some(process) = guard.as_mut() {
@@ -263,7 +289,7 @@ fn deploy_start(app: tauri::AppHandle, state: tauri::State<'_, AppState>, input:
             return Err("An installation is already running.".into());
         }
     }
-    let remote = deploy_script(&input.repository, WORKER_RELEASE);
+    let remote = deploy_script(&input.repository, WORKER_RELEASE, runtime_choice(runtime.as_deref()));
     let (child, log_path) = spawn_follow(&app, &input, &remote, false)?;
     *guard = Some(DeployProcess { child, log_path, input, finished: None });
     Ok(())
@@ -337,6 +363,33 @@ fn deploy_status(app: tauri::AppHandle, state: tauri::State<'_, AppState>) -> Re
     }))
 }
 
+/// Is SSH actually answering? A rented machine can show "running" minutes
+/// before its SSH daemon (or Vast's relay to it) accepts connections.
+#[tauri::command(async)]
+fn probe_ssh(app: tauri::AppHandle, input: ServerInput) -> Result<String, String> {
+    ssh_run(
+        &app,
+        &input,
+        "echo ready; uname -sm; (nvidia-smi --query-gpu=name,driver_version --format=csv,noheader 2>/dev/null | head -1) || true",
+    )
+    .map_err(explain_ssh_error)
+}
+
+/// What is on the server already: "missing" (never installed), "running" (the
+/// API answers) or "stopped" (installed but not answering; restart attempted
+/// for the native runtime).
+#[tauri::command(async)]
+fn worker_remote_state(app: tauri::AppHandle, input: ServerInput) -> Result<String, String> {
+    let script = "if ! grep -q '^CLOUD_VOICE_API_TOKEN=.' \"$HOME/cloud-voice/.env\" 2>/dev/null; then echo missing; exit 0; fi; \
+code=$(curl -s -o /dev/null -m 5 -w '%{http_code}' http://127.0.0.1:8765/v1/health || true); \
+if [ \"$code\" = 401 ] || [ \"$code\" = 200 ]; then echo running; exit 0; fi; \
+if [ -x \"$HOME/cloud-voice-runtime/start.sh\" ]; then \"$HOME/cloud-voice-runtime/start.sh\"; \
+for i in $(seq 1 30); do code=$(curl -s -o /dev/null -m 3 -w '%{http_code}' http://127.0.0.1:8765/v1/health || true); \
+if [ \"$code\" = 401 ] || [ \"$code\" = 200 ]; then echo running; exit 0; fi; sleep 2; done; fi; echo stopped";
+    let output = ssh_run(&app, &input, script).map_err(explain_ssh_error)?;
+    Ok(output.lines().last().unwrap_or("missing").trim().to_string())
+}
+
 #[tauri::command(async)]
 fn connect_worker(app: tauri::AppHandle, state: tauri::State<'_, AppState>, input: ServerInput) -> Result<Value, String> {
     validate(&input)?;
@@ -389,6 +442,8 @@ fn connect_worker(app: tauri::AppHandle, state: tauri::State<'_, AppState>, inpu
     }
     *state.last_target.lock().unwrap() = Some(Target::Ssh(input));
     *state.local_keepalive.lock().unwrap() = None;
+    // The caller marks a rental active again after connecting to one.
+    *state.active_rental.lock().unwrap() = None;
     *state.connection.lock().unwrap() = Some(Arc::new(connection));
     Ok(summary)
 }
@@ -440,11 +495,42 @@ fn forget_host_key(app: tauri::AppHandle, host: String, port: u16) -> Result<(),
 #[tauri::command(async)]
 fn disconnect_worker(state: tauri::State<'_, AppState>) -> Result<(), String> {
     // Forget the target too, or the next command would silently reconnect.
+    drop_connection(&state);
+    *state.active_rental.lock().unwrap() = None;
+    Ok(())
+}
+
+/// Close the tunnel and forget the target, without reconnecting.
+pub(crate) fn drop_connection(state: &AppState) {
     *state.last_target.lock().unwrap() = None;
     *state.local_keepalive.lock().unwrap() = None;
     if let Some(connection) = state.connection.lock().unwrap().take() {
         connection.shutdown();
     }
+}
+
+/// One GET on the current connection, never reconnecting: background checks
+/// must not reopen a tunnel the user closed.
+pub(crate) fn current_worker_request(state: &AppState, path: &str) -> Result<Value, String> {
+    let connection = state
+        .connection
+        .lock()
+        .unwrap()
+        .clone()
+        .ok_or_else(|| "Not connected.".to_string())?;
+    if !connection.is_alive() {
+        return Err("The connection is down.".into());
+    }
+    connection.request("GET", path, None, None)
+}
+
+/// Quit, optionally stopping rentals that are still billing first.
+#[tauri::command(async)]
+fn app_exit(app: tauri::AppHandle, stop_rentals: bool) -> Result<(), String> {
+    if stop_rentals {
+        vast::stop_all_running(&app)?;
+    }
+    app.exit(0);
     Ok(())
 }
 
@@ -845,6 +931,53 @@ fn download_backup(state: tauri::State<'_, AppState>, destination_path: String) 
     Ok(destination.to_string_lossy().into_owned())
 }
 
+/// Back up the connected worker into the app's own folder, so destroying a
+/// rental never loses the voice library. Returns the archive path.
+#[tauri::command(async)]
+fn auto_backup(app: tauri::AppHandle, state: tauri::State<'_, AppState>, tag: String) -> Result<String, String> {
+    let safe: String = tag
+        .chars()
+        .filter(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
+        .take(40)
+        .collect();
+    let directory = app_data_dir(&app)?.join("backups");
+    fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0);
+    let destination = directory.join(format!("{stamp}-{}.tar.gz", if safe.is_empty() { "worker" } else { &safe }));
+    let partial = destination.with_extension("part");
+    with_connection(&state, |connection| connection.download("/v1/backup", &partial))?;
+    fs::rename(&partial, &destination).map_err(|error| error.to_string())?;
+    // Keep the ten newest; voice libraries can be large.
+    let mut archives: Vec<PathBuf> = fs::read_dir(&directory)
+        .map_err(|error| error.to_string())?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| path.to_string_lossy().ends_with(".tar.gz"))
+        .collect();
+    archives.sort();
+    while archives.len() > 10 {
+        let _ = fs::remove_file(archives.remove(0));
+    }
+    Ok(destination.to_string_lossy().into_owned())
+}
+
+/// The newest automatic backup, if any.
+#[tauri::command(async)]
+fn latest_auto_backup(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    let directory = app_data_dir(&app)?.join("backups");
+    let Ok(entries) = fs::read_dir(&directory) else {
+        return Ok(None);
+    };
+    let mut archives: Vec<PathBuf> = entries
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| path.to_string_lossy().ends_with(".tar.gz"))
+        .collect();
+    archives.sort();
+    Ok(archives.pop().map(|path| path.to_string_lossy().into_owned()))
+}
+
 #[tauri::command(async)]
 fn restore_backup(state: tauri::State<'_, AppState>, archive_path: String) -> Result<Value, String> {
     let archive = PathBuf::from(&archive_path);
@@ -1013,7 +1146,24 @@ pub fn run() {
             fs::create_dir_all(&directory)?;
             let state = app.state::<AppState>();
             *state.data_dir.lock().unwrap() = Some(directory);
+            vast::start_guard(app.handle().clone());
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            // Closing the window while a rental bills would quietly cost money:
+            // ask once. A second close within 20 seconds always goes through,
+            // so a broken page can never trap the user.
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let state = window.state::<AppState>();
+                let billing = !state.running_rentals.lock().unwrap().is_empty();
+                let mut prompted = state.close_prompted.lock().unwrap();
+                let recently = prompted.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(20));
+                if billing && !recently {
+                    *prompted = Some(std::time::Instant::now());
+                    api.prevent_close();
+                    let _ = window.emit("confirm-close", ());
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             probe_server,
@@ -1048,6 +1198,11 @@ pub fn run() {
             brand_virtual_microphone,
             restore_virtual_microphone,
             forget_host_key,
+            probe_ssh,
+            worker_remote_state,
+            auto_backup,
+            latest_auto_backup,
+            app_exit,
             vast::vast_link_key,
             vast::vast_unlink_key,
             vast::vast_account,
@@ -1055,6 +1210,11 @@ pub fn run() {
             vast::vast_rent,
             vast::vast_instances,
             vast::vast_instance_action,
+            vast::vast_instance_logs,
+            vast::vast_attach_key,
+            vast::vast_guard_get,
+            vast::vast_guard_set,
+            vast::vast_set_active,
             local::local_probe,
             local::local_install_start,
             local::local_install_status,
@@ -1083,7 +1243,7 @@ mod deploy_tests {
         )
         .unwrap();
         // git is stubbed: the clone exists and fetch/checkout succeed.
-        let script = deploy_script("https://github.com/owner/repo", "abc123");
+        let script = deploy_script("https://github.com/owner/repo", "abc123", "auto");
         let wrapped = format!("git() {{ case \"$1\" in rev-parse) echo abc123;; *) return 0;; esac; }}; export -f git; {script}");
         let output = Command::new("bash")
             .arg("-c")

@@ -1,31 +1,30 @@
 import React from "react";
+import "./devmock";
 import { createRoot } from "react-dom/client";
-import type { ServerInput, SystemInfo } from "./api";
-import { workerSystem } from "./api";
+import { listen } from "@tauri-apps/api/event";
+import type { ServerInput, SystemInfo, VastInstance } from "./api";
+import { appExit, vastInstances, vastSetActive, workerSystem } from "./api";
 import { ServerPage } from "./pages/ServerPage";
 import { VoicesPage } from "./pages/VoicesPage";
 import { VoiceToVoicePage } from "./pages/VoiceToVoicePage";
 import { RealtimePage } from "./pages/RealtimePage";
-import { PlaceholderPage } from "./pages/PlaceholderPage";
 import { TtsPage } from "./pages/TtsPage";
 import { TrainingPage } from "./pages/TrainingPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { RentGpuPage } from "./pages/RentGpuPage";
 import { LocalPage } from "./pages/LocalPage";
 import { setJobScope } from "./jobStore";
+import { useLaunch } from "./rental";
+import { BrandMark, Icon, Meter, Modal, ToastStack, money, toast } from "./ui";
 import "./style.css";
 
 type View = "realtime" | "voices" | "tts" | "voice-to-voice" | "training" | "server" | "rent" | "local" | "settings";
 
-const defaultServer: ServerInput = {
-  host: "",
-  port: 22,
-  username: "",
-  keyPath: "",
-  repository: "",
-};
+const defaultServer: ServerInput = { host: "", port: 22, username: "", keyPath: "", repository: "" };
 
 const storageKey = "cloud-voice-server";
+const rentalKey = "cloud-voice-active-rental";
+const themeKey = "cloud-voice-theme";
 
 // Jobs used to be stored under one global key and could be polled against the
 // wrong worker. They are now stored per worker; drop the unscoped leftovers.
@@ -39,19 +38,58 @@ function loadServer(): ServerInput {
   }
 }
 
+function applyTheme(theme: "dark" | "light") {
+  document.documentElement.dataset.theme = theme;
+  localStorage.setItem(themeKey, theme);
+}
+applyTheme(localStorage.getItem(themeKey) === "light" ? "light" : "dark");
+
+const NAVIGATION: { group: string; items: { key: View; label: string; icon: string }[] }[] = [
+  { group: "Live", items: [{ key: "realtime", label: "Realtime", icon: "live" }] },
+  {
+    group: "Studio",
+    items: [
+      { key: "voices", label: "Voice library", icon: "voices" },
+      { key: "voice-to-voice", label: "Voice to Voice", icon: "convert" },
+      { key: "tts", label: "Text to Speech", icon: "tts" },
+      { key: "training", label: "Training", icon: "training" },
+    ],
+  },
+  {
+    group: "Compute",
+    items: [
+      { key: "rent", label: "Rent GPU", icon: "cloud" },
+      { key: "local", label: "This PC", icon: "desktop" },
+      { key: "server", label: "My server", icon: "server" },
+    ],
+  },
+  { group: "App", items: [{ key: "settings", label: "Settings", icon: "settings" }] },
+];
+
 function App() {
-  const [view, setView] = React.useState<View>("server");
+  const [view, setView] = React.useState<View>("rent");
   const [server, setServerState] = React.useState<ServerInput>(loadServer);
   const [online, setOnline] = React.useState(false);
   const [system, setSystem] = React.useState<SystemInfo | null>(null);
   const [voiceCount, setVoiceCount] = React.useState(0);
-  const [engineReady, setEngineReady] = React.useState(false);
   const [degraded, setDegraded] = React.useState(false);
+  const [theme, setTheme] = React.useState<"dark" | "light">(() => (document.documentElement.dataset.theme === "light" ? "light" : "dark"));
+  const [activeRental, setActiveRentalState] = React.useState<number | null>(() => Number(localStorage.getItem(rentalKey)) || null);
+  const [rentals, setRentals] = React.useState<VastInstance[]>([]);
+  const [closing, setClosing] = React.useState(false);
+  const [quitting, setQuitting] = React.useState(false);
   const failures = React.useRef(0);
+  const launch = useLaunch();
 
   const setServer = (next: ServerInput) => {
     setServerState(next);
     localStorage.setItem(storageKey, JSON.stringify(next));
+  };
+
+  const setActiveRental = (id: number | null) => {
+    setActiveRentalState(id);
+    if (id) localStorage.setItem(rentalKey, String(id));
+    else localStorage.removeItem(rentalKey);
   };
 
   const refresh = React.useCallback(async () => {
@@ -61,12 +99,10 @@ function App() {
       setDegraded(false);
       setSystem(info);
       setVoiceCount(info.voices);
-      setEngineReady(info.engines?.["seed-vc"]?.status === "ready");
       setOnline(true);
     } catch {
-      // Services restart during an install and a long build restarts every
-      // container, so a single failed poll is expected. Only give up after
-      // several in a row, and never discard the last known status.
+      // Services restart during an install, so one failed poll is expected.
+      // Only give up after several in a row, keeping the last known status.
       failures.current += 1;
       if (failures.current >= 3) {
         setOnline(false);
@@ -80,132 +116,222 @@ function App() {
 
   React.useEffect(() => {
     if (!online) return;
-    const timer = window.setInterval(refresh, 30000);
+    const timer = window.setInterval(refresh, 15000);
     return () => window.clearInterval(timer);
   }, [online, refresh]);
 
-  const navigation: { group: string; items: { key: View; label: string; soon?: boolean }[] }[] = [
-    {
-      group: "Live",
-      items: [{ key: "realtime", label: "Realtime" }],
-    },
-    {
-      group: "Library",
-      items: [{ key: "voices", label: "Voices" }],
-    },
-    {
-      group: "Studio",
-      items: [
-        { key: "voice-to-voice", label: "Voice to Voice" },
-        { key: "tts", label: "Text to Speech" },
-      ],
-    },
-    {
-      group: "Worker",
-      items: [
-        { key: "training", label: "Training" },
-        { key: "server", label: "Server" },
-        { key: "rent", label: "Rent GPU" },
-        { key: "local", label: "Run locally" },
-        { key: "settings", label: "Settings" },
-      ],
-    },
-  ];
+  // Rentals billing right now, for the top bar and the quit prompt.
+  const refreshRentals = React.useCallback(() => {
+    vastInstances()
+      .then((items) => setRentals(items.filter((item) => item.ours && item.status !== "exited" && item.status !== "stopped")))
+      .catch(() => undefined);
+  }, []);
+  React.useEffect(() => {
+    refreshRentals();
+    const timer = window.setInterval(refreshRentals, 60000);
+    return () => window.clearInterval(timer);
+  }, [refreshRentals]);
+
+  React.useEffect(() => {
+    const unlisten = [
+      listen("confirm-close", () => setClosing(true)),
+      listen<{ instanceId: number; reason: string }>("rental-guard", (event) => {
+        toast("warn", `Stopped rental #${event.payload.instanceId}`, `The cost guard stopped it because ${event.payload.reason}.`, 15000);
+        setActiveRental(null);
+        setOnline(false);
+        setSystem(null);
+        refreshRentals();
+      }),
+    ];
+    return () => unlisten.forEach((promise) => void promise.then((stop) => stop()));
+  }, [refreshRentals]);
+
+  const connected = (scope: string) => {
+    setJobScope(scope);
+    void refresh();
+  };
+
+  const burnRate = rentals.reduce((sum, item) => sum + (item.pricePerHour ?? 0), 0);
+  const gpu = system?.gpus[0];
+  const memoryUsed = gpu ? Number(gpu.memory_used_mib) / 1024 : null;
+  const memoryTotal = gpu ? Number(gpu.memory_total_mib) / 1024 : 0;
+  const current = NAVIGATION.flatMap((section) => section.items).find((item) => item.key === view);
 
   return (
     <div className="shell">
       <aside className="sidebar">
         <div className="brand">
-          <span className="brand-mark">C</span>
+          <BrandMark live={launch.running} />
           <span>
             Cloud Voice <strong>Studio</strong>
+            <small>{online ? (system?.runtime?.kind === "native" ? "native worker" : "worker online") : "no worker"}</small>
           </span>
         </div>
         <nav>
-          {navigation.map((section) => (
+          {NAVIGATION.map((section) => (
             <div className="nav-group" key={section.group}>
               <span className="nav-group-label">{section.group}</span>
               {section.items.map((item) => (
-                <button
-                  key={item.key}
-                  className={`nav-item ${view === item.key ? "active" : ""}`}
-                  onClick={() => setView(item.key)}
-                >
+                <button key={item.key} className={`nav-item ${view === item.key ? "active" : ""}`} onClick={() => setView(item.key)}>
+                  <Icon name={item.icon} />
                   <span>{item.label}</span>
-                  {item.soon && <span className="chip">soon</span>}
+                  {item.key === "voices" && voiceCount > 0 && <span className="count">{voiceCount}</span>}
+                  {item.key === "rent" && launch.running && <span className="spinner" style={{ marginLeft: "auto", width: 11, height: 11 }} />}
                 </button>
               ))}
             </div>
           ))}
         </nav>
-        <div className="sidebar-bottom">
-          <span className={`status-dot ${online ? (degraded ? "warn" : "good") : ""}`} />
-          <div>
-            <div>{online ? (degraded ? "Worker busy" : "Worker connected") : "Worker offline"}</div>
-            <div className="muted small">
-              {online
-                ? degraded
-                  ? "retrying…"
-                  : engineReady
-                    ? "Seed-VC ready"
-                    : "Seed-VC idle"
-                : server.host || "not configured"}
-            </div>
+        <div className="worker-card">
+          <div className="worker-card-head">
+            <span className={`status-dot ${online ? (degraded ? "warn" : "good") : ""}`} />
+            {online ? (degraded ? "Reconnecting…" : "Worker connected") : "Worker offline"}
           </div>
+          <div className="muted">
+            {online
+              ? gpu?.name ?? "GPU worker"
+              : launch.running
+                ? "launching a rental…"
+                : server.host || "rent, run locally or add a server"}
+          </div>
+          {online && gpu && (
+            <>
+              <Meter label="VRAM" value={memoryUsed} max={memoryTotal} unit=" GB" digits={1} />
+              {gpu.utilization_percent != null && <div style={{ marginTop: 8 }}><Meter label="GPU load" value={gpu.utilization_percent} max={100} unit="%" /></div>}
+            </>
+          )}
+          {!online && !launch.running && (
+            <button className="primary small" onClick={() => setView("rent")}><Icon name="bolt" size={13} /> Get a GPU</button>
+          )}
         </div>
       </aside>
 
       <main className="content">
         <header className="topbar">
-          <span>{navigation.flatMap((section) => section.items).find((item) => item.key === view)?.label}</span>
-          <span className="topbar-right">
-            {online && system?.gpus[0] && <span className="muted">{system.gpus[0].name}</span>}
-            <span className="version">{voiceCount} voices</span>
-          </span>
+          <div className="crumbs">
+            <Icon name={current?.icon ?? "home"} size={16} />
+            <strong>{current?.label}</strong>
+          </div>
+          <div className="topbar-right">
+            {burnRate > 0 && (
+              <button className="topbar-pill money" onClick={() => setView("rent")} title="Rentals billing now">
+                <Icon name="wallet" size={13} /> <strong>{money(burnRate)}/h</strong> {rentals.length} running
+              </button>
+            )}
+            {online && gpu && (
+              <span className="topbar-pill">
+                <Icon name="gpu" size={13} /> <strong>{gpu.name}</strong>
+                {gpu.temperature_c != null && <span>{Math.round(gpu.temperature_c)}°C</span>}
+              </span>
+            )}
+            <span className="topbar-pill"><Icon name="voices" size={13} /> <strong>{voiceCount}</strong> voices</span>
+            <button
+              className="icon-btn"
+              title={theme === "dark" ? "Light theme" : "Dark theme"}
+              onClick={() => {
+                const next = theme === "dark" ? "light" : "dark";
+                setTheme(next);
+                applyTheme(next);
+              }}
+            >
+              <Icon name={theme === "dark" ? "sun" : "moon"} />
+            </button>
+          </div>
         </header>
 
-        {view === "server" && (
-          <ServerPage
-            server={server}
-            setServer={setServer}
-            online={online}
-            system={system}
-            onConnected={(connectedServer) => {
-              setJobScope(`${connectedServer.username}@${connectedServer.host}:${connectedServer.port}`);
-              void refresh();
-            }}
-            onDisconnected={() => {
-              setJobScope(null);
-              setOnline(false);
-              setSystem(null);
-            }}
-          />
-        )}
-        {view === "rent" && (
-          <RentGpuPage
-            onUseInstance={(target) => {
-              setServer({ ...server, ...target, keyPath: target.keyPath || server.keyPath });
-              setView("server");
-            }}
-          />
-        )}
-        {view === "local" && (
-          <LocalPage
-            repository={server.repository}
-            online={online}
-            onConnected={() => {
-              setJobScope("local@wsl");
-              void refresh();
-            }}
-          />
-        )}
-        {view === "voices" && <VoicesPage online={online} onCountChange={setVoiceCount} />}
-        {view === "voice-to-voice" && <VoiceToVoicePage online={online} />}
-        {view === "realtime" && <RealtimePage online={online} />}
-        {view === "tts" && <TtsPage online={online} />}
-        {view === "training" && <TrainingPage online={online} onVoicesChanged={refresh} />}
-        {view === "settings" && <SettingsPage online={online} system={system} onRestored={refresh} />}
+        <div className="scroll">
+          {view === "server" && (
+            <ServerPage
+              server={server}
+              setServer={setServer}
+              online={online}
+              system={system}
+              onConnected={(connectedServer) => {
+                setActiveRental(null);
+                connected(`${connectedServer.username}@${connectedServer.host}:${connectedServer.port}`);
+              }}
+              onDisconnected={() => {
+                setJobScope(null);
+                setActiveRental(null);
+                setOnline(false);
+                setSystem(null);
+              }}
+            />
+          )}
+          {view === "rent" && (
+            <RentGpuPage
+              repository={server.repository}
+              online={online}
+              activeRental={activeRental}
+              onConnected={(target, info, instanceId) => {
+                setServer({ ...server, ...target });
+                setActiveRental(instanceId);
+                setSystem(info);
+                connected(`${target.username}@${target.host}:${target.port}`);
+                refreshRentals();
+                toast("good", "GPU connected", `${info.gpus[0]?.name ?? "Your rental"} is ready to use.`);
+              }}
+              onRentalGone={(instanceId) => {
+                if (activeRental === instanceId) {
+                  setActiveRental(null);
+                  setOnline(false);
+                  setSystem(null);
+                  setJobScope(null);
+                }
+                refreshRentals();
+              }}
+              onOpenRealtime={() => setView("realtime")}
+            />
+          )}
+          {view === "local" && (
+            <LocalPage
+              repository={server.repository}
+              online={online}
+              onConnected={() => {
+                setActiveRental(null);
+                void vastSetActive(null);
+                connected("local@wsl");
+              }}
+            />
+          )}
+          {view === "voices" && <VoicesPage online={online} onCountChange={setVoiceCount} />}
+          {view === "voice-to-voice" && <VoiceToVoicePage online={online} />}
+          {view === "realtime" && <RealtimePage online={online} />}
+          {view === "tts" && <TtsPage online={online} />}
+          {view === "training" && <TrainingPage online={online} onVoicesChanged={refresh} />}
+          {view === "settings" && <SettingsPage online={online} system={system} onRestored={refresh} />}
+        </div>
       </main>
+
+      <ToastStack />
+
+      {closing && (
+        <Modal onClose={() => setClosing(false)}>
+          <h2>A rented GPU is still running</h2>
+          <p className="muted">
+            {rentals.length || 1} machine{rentals.length === 1 ? "" : "s"} still billing
+            {burnRate > 0 ? ` at ${money(burnRate)}/hour` : ""}. Closing the app does not stop them, and the cost guard
+            only runs while the app is open.
+          </p>
+          <div className="actions">
+            <button className="ghost" onClick={() => setClosing(false)}>Cancel</button>
+            <button className="secondary" disabled={quitting} onClick={() => void appExit(false)}>Keep running and quit</button>
+            <button
+              className="primary"
+              disabled={quitting}
+              onClick={() => {
+                setQuitting(true);
+                appExit(true).catch((error) => {
+                  setQuitting(false);
+                  toast("bad", "Could not stop the rentals", String(error), 12000);
+                });
+              }}
+            >
+              {quitting ? <span className="spinner" /> : <Icon name="stop" size={14} />} Stop them and quit
+            </button>
+          </div>
+        </Modal>
+      )}
     </div>
   );
 }
