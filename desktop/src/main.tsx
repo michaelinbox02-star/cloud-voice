@@ -13,18 +13,23 @@ import { TrainingPage } from "./pages/TrainingPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { RentGpuPage } from "./pages/RentGpuPage";
 import { LocalPage } from "./pages/LocalPage";
-import { setJobScope } from "./jobStore";
+import { HomePage } from "./pages/HomePage";
+import { setJobScope, useJobs } from "./jobStore";
 import { useLaunch } from "./rental";
+import { CommandPalette, JobsDrawer, Wizard } from "./shell";
+import type { PaletteAction } from "./shell";
 import { BrandMark, Icon, Meter, Modal, ToastStack, money, toast } from "./ui";
+import { useLive } from "./voiceMeta";
 import "./style.css";
 
-type View = "realtime" | "voices" | "tts" | "voice-to-voice" | "training" | "server" | "rent" | "local" | "settings";
+type View = "home" | "realtime" | "voices" | "tts" | "voice-to-voice" | "training" | "server" | "rent" | "local" | "settings";
 
 const defaultServer: ServerInput = { host: "", port: 22, username: "", keyPath: "", repository: "" };
 
 const storageKey = "cloud-voice-server";
 const rentalKey = "cloud-voice-active-rental";
 const themeKey = "cloud-voice-theme";
+const onboardedKey = "cloud-voice-onboarded";
 
 // Jobs used to be stored under one global key and could be polled against the
 // wrong worker. They are now stored per worker; drop the unscoped leftovers.
@@ -45,7 +50,13 @@ function applyTheme(theme: "dark" | "light") {
 applyTheme(localStorage.getItem(themeKey) === "light" ? "light" : "dark");
 
 const NAVIGATION: { group: string; items: { key: View; label: string; icon: string }[] }[] = [
-  { group: "Live", items: [{ key: "realtime", label: "Realtime", icon: "live" }] },
+  {
+    group: "Live",
+    items: [
+      { key: "home", label: "Home", icon: "home" },
+      { key: "realtime", label: "Realtime", icon: "live" },
+    ],
+  },
   {
     group: "Studio",
     items: [
@@ -67,7 +78,7 @@ const NAVIGATION: { group: string; items: { key: View; label: string; icon: stri
 ];
 
 function App() {
-  const [view, setView] = React.useState<View>("rent");
+  const [view, setView] = React.useState<View>("home");
   const [server, setServerState] = React.useState<ServerInput>(loadServer);
   const [online, setOnline] = React.useState(false);
   const [system, setSystem] = React.useState<SystemInfo | null>(null);
@@ -78,8 +89,39 @@ function App() {
   const [rentals, setRentals] = React.useState<VastInstance[]>([]);
   const [closing, setClosing] = React.useState(false);
   const [quitting, setQuitting] = React.useState(false);
+  const [wizard, setWizard] = React.useState(() => !localStorage.getItem(onboardedKey) && !loadServer().host);
+  const [palette, setPalette] = React.useState(false);
+  const [jobsOpen, setJobsOpen] = React.useState(false);
+  const [realtimeMounted, setRealtimeMounted] = React.useState(false);
+  const realtimeMountedRef = React.useRef(false);
+  React.useEffect(() => {
+    if (view === "realtime") setRealtimeMounted(true);
+  }, [view]);
+  React.useEffect(() => {
+    realtimeMountedRef.current = realtimeMounted;
+  }, [realtimeMounted]);
   const failures = React.useRef(0);
   const launch = useLaunch();
+  const live = useLive();
+  const jobs = useJobs();
+  const activeJobs = jobs.filter((job) => job.status === "queued" || job.status === "running").length;
+
+  React.useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        setPalette((open) => !open);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  const finishWizard = (choice?: View) => {
+    localStorage.setItem(onboardedKey, "1");
+    setWizard(false);
+    if (choice) setView(choice);
+  };
 
   const setServer = (next: ServerInput) => {
     setServerState(next);
@@ -135,6 +177,10 @@ function App() {
   React.useEffect(() => {
     const unlisten = [
       listen("confirm-close", () => setClosing(true)),
+      // Before the Realtime page has been opened, a tray action opens it first.
+      listen("tray-toggle-live", () => {
+        if (!realtimeMountedRef.current) setView("realtime");
+      }),
       listen<{ instanceId: number; reason: string }>("rental-guard", (event) => {
         toast("warn", `Stopped rental #${event.payload.instanceId}`, `The cost guard stopped it because ${event.payload.reason}.`, 15000);
         setActiveRental(null);
@@ -151,22 +197,46 @@ function App() {
     void refresh();
   };
 
+  // Browser preview only: lets the mocked backend show the connected state.
+  if (import.meta.env.DEV) (window as unknown as Record<string, unknown>).__devConnect = () => connected("dev");
+
   const burnRate = rentals.reduce((sum, item) => sum + (item.pricePerHour ?? 0), 0);
   const gpu = system?.gpus[0];
   const memoryUsed = gpu ? Number(gpu.memory_used_mib) / 1024 : null;
   const memoryTotal = gpu ? Number(gpu.memory_total_mib) / 1024 : 0;
   const current = NAVIGATION.flatMap((section) => section.items).find((item) => item.key === view);
+  const toggleTheme = () => {
+    const next = theme === "dark" ? "light" : "dark";
+    setTheme(next);
+    applyTheme(next);
+  };
+  const paletteActions: PaletteAction[] = [
+    ...NAVIGATION.flatMap((section) => section.items).map((item) => ({
+      id: `go-${item.key}`,
+      label: `Go to ${item.label}`,
+      icon: item.icon,
+      hint: sectionHint(item.key),
+      run: () => setView(item.key),
+    })),
+    { id: "jobs", label: "Show jobs", icon: "jobs", hint: activeJobs ? `${activeJobs} running` : undefined, run: () => setJobsOpen(true) },
+    { id: "theme", label: theme === "dark" ? "Switch to light theme" : "Switch to dark theme", icon: theme === "dark" ? "sun" : "moon", run: toggleTheme },
+    { id: "rent", label: "Rent a GPU", icon: "bolt", run: () => setView("rent") },
+    { id: "wizard", label: "Show the welcome guide", icon: "sparkle", run: () => setWizard(true) },
+  ];
 
   return (
     <div className="shell">
       <aside className="sidebar">
         <div className="brand">
-          <BrandMark live={launch.running} />
+          <BrandMark live={launch.running || live} />
           <span>
             Cloud Voice <strong>Studio</strong>
             <small>{online ? (system?.runtime?.kind === "native" ? "native worker" : "worker online") : "no worker"}</small>
           </span>
         </div>
+        <button className="search-trigger" onClick={() => setPalette(true)}>
+          <Icon name="search" size={14} /> Jump to… <kbd>Ctrl K</kbd>
+        </button>
         <nav>
           {NAVIGATION.map((section) => (
             <div className="nav-group" key={section.group}>
@@ -177,6 +247,7 @@ function App() {
                   <span>{item.label}</span>
                   {item.key === "voices" && voiceCount > 0 && <span className="count">{voiceCount}</span>}
                   {item.key === "rent" && launch.running && <span className="spinner" style={{ marginLeft: "auto", width: 11, height: 11 }} />}
+                  {item.key === "realtime" && live && <span className="live-dot" title="Live" />}
                 </button>
               ))}
             </div>
@@ -225,21 +296,20 @@ function App() {
               </span>
             )}
             <span className="topbar-pill"><Icon name="voices" size={13} /> <strong>{voiceCount}</strong> voices</span>
-            <button
-              className="icon-btn"
-              title={theme === "dark" ? "Light theme" : "Dark theme"}
-              onClick={() => {
-                const next = theme === "dark" ? "light" : "dark";
-                setTheme(next);
-                applyTheme(next);
-              }}
-            >
+            <button className="topbar-pill" onClick={() => setJobsOpen(true)} title="Jobs">
+              {activeJobs ? <span className="spinner" style={{ width: 11, height: 11 }} /> : <Icon name="jobs" size={13} />}
+              <strong>{activeJobs || jobs.length}</strong> {activeJobs ? "running" : "jobs"}
+            </button>
+            <button className="icon-btn" title={theme === "dark" ? "Light theme" : "Dark theme"} onClick={toggleTheme}>
               <Icon name={theme === "dark" ? "sun" : "moon"} />
             </button>
           </div>
         </header>
 
         <div className="scroll">
+          {view === "home" && (
+            <HomePage online={online} system={system} rentals={rentals} onNavigate={(next) => setView(next)} onOpenJobs={() => setJobsOpen(true)} />
+          )}
           {view === "server" && (
             <ServerPage
               server={server}
@@ -296,7 +366,12 @@ function App() {
           )}
           {view === "voices" && <VoicesPage online={online} onCountChange={setVoiceCount} />}
           {view === "voice-to-voice" && <VoiceToVoicePage online={online} />}
-          {view === "realtime" && <RealtimePage online={online} />}
+          {realtimeMounted && (
+            // Kept mounted once opened: unmounting would cut a live session's audio.
+            <div style={{ display: view === "realtime" ? undefined : "none" }}>
+              <RealtimePage online={online} visible={view === "realtime"} />
+            </div>
+          )}
           {view === "tts" && <TtsPage online={online} />}
           {view === "training" && <TrainingPage online={online} onVoicesChanged={refresh} />}
           {view === "settings" && <SettingsPage online={online} system={system} onRestored={refresh} />}
@@ -304,6 +379,9 @@ function App() {
       </main>
 
       <ToastStack />
+      {wizard && <Wizard onChoose={(choice) => finishWizard(choice)} onSkip={() => finishWizard()} />}
+      {palette && <CommandPalette actions={paletteActions} onClose={() => setPalette(false)} />}
+      {jobsOpen && <JobsDrawer onClose={() => setJobsOpen(false)} />}
 
       {closing && (
         <Modal onClose={() => setClosing(false)}>
@@ -334,6 +412,10 @@ function App() {
       )}
     </div>
   );
+}
+
+function sectionHint(view: View): string | undefined {
+  return NAVIGATION.find((section) => section.items.some((item) => item.key === view))?.group;
 }
 
 createRoot(document.getElementById("root")!).render(<App />);

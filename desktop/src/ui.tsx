@@ -162,7 +162,7 @@ export function Meter({ label, value, max, unit = "", digits = 0 }: { label: str
   );
 }
 
-export function Ring({ value, label, color }: { value: number | null | undefined; label: string; color?: string }) {
+export function Ring({ value, label, color, unit = "%" }: { value: number | null | undefined; label: string; color?: string; unit?: string }) {
   const ratio = value == null ? 0 : Math.min(1, Math.max(0, value / 100));
   const radius = 31;
   const circumference = 2 * Math.PI * radius;
@@ -190,7 +190,7 @@ export function Ring({ value, label, color }: { value: number | null | undefined
       </svg>
       <div className="ring-label">
         <div>
-          {value == null ? "—" : `${Math.round(value)}%`}
+          {value == null ? "—" : `${Math.round(value)}${unit}`}
           <small>{label}</small>
         </div>
       </div>

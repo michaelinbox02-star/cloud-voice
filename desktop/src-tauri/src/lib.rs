@@ -5,6 +5,7 @@
 //! never exposed publicly and the worker credential never enters the webview.
 
 mod local;
+mod tray;
 mod vast;
 mod virtualmic;
 mod worker;
@@ -1147,6 +1148,10 @@ pub fn run() {
             let state = app.state::<AppState>();
             *state.data_dir.lock().unwrap() = Some(directory);
             vast::start_guard(app.handle().clone());
+            if let Err(error) = tray::create(app.handle()) {
+                // A missing tray is cosmetic; never block startup on it.
+                eprintln!("tray icon unavailable: {error}");
+            }
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -1229,6 +1234,7 @@ pub fn run() {
             local::local_native_stop,
             local::local_storage,
             local::local_storage_clear,
+            tray::tray_update,
         ])
         .build(tauri::generate_context!())
         .expect("Cloud Voice Studio failed to start")

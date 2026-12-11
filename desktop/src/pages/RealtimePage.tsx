@@ -8,8 +8,14 @@ import {
   realtimeOffer,
   realtimeStats,
 } from "../api";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { Badge, Icon, Sparkline } from "../ui";
+import { setLive as publishLive, useVoiceMeta, voiceColour } from "../voiceMeta";
 
-type Props = { online: boolean };
+/** `visible` is false while another page is shown: the page stays mounted so
+ * a live session keeps playing into the virtual cable. */
+type Props = { online: boolean; visible?: boolean };
 
 type DeviceOption = { id: string; label: string };
 
@@ -115,7 +121,9 @@ async function waitForSocketOpen(socket: WebSocket, timeoutMs = 10000): Promise<
   });
 }
 
-export function RealtimePage({ online }: Props) {
+export function RealtimePage({ online, visible = true }: Props) {
+  const meta = useVoiceMeta();
+  const [latencyHistory, setLatencyHistory] = useState<number[]>([]);
   const [voices, setVoices] = useState<Voice[]>([]);
   const [voiceId, setVoiceId] = useState("");
   const [preset, setPreset] = useState<RealtimePreset>("balanced");
@@ -163,14 +171,47 @@ export function RealtimePage({ online }: Props) {
       setVoices([]);
       return;
     }
+    if (!visible) return;
     listVoices()
       .then((result) => {
         const seedVoices = result.voices.filter((voice) => voice.engine === "seed-vc");
         setVoices(seedVoices);
-        if (seedVoices.length > 0) setVoiceId((current) => current || seedVoices[0].id);
+        if (seedVoices.length > 0) setVoiceId((current) => (seedVoices.some((voice) => voice.id === current) ? current : seedVoices[0].id));
       })
       .catch((problem) => setError(String(problem)));
-  }, [online]);
+  }, [online, visible]);
+
+  // Tell the rest of the app (sidebar, brand mark) when a session is live.
+  useEffect(() => {
+    publishLive(live);
+    if (live) setLatencyHistory([]);
+  }, [live]);
+  useEffect(() => () => publishLive(false), []);
+
+  useEffect(() => {
+    if (live && stats?.inference_ms_mean) setLatencyHistory((values) => [...values, stats.inference_ms_mean as number].slice(-90));
+  }, [live, stats]);
+
+  // Quick slots: starred voices first, then the rest, on keys 1–9.
+  const slots = useMemo(
+    () =>
+      [...voices]
+        .sort((a, b) => Number(Boolean(meta[b.id]?.favourite)) - Number(Boolean(meta[a.id]?.favourite)))
+        .slice(0, 9),
+    [voices, meta],
+  );
+  useEffect(() => {
+    if (!visible) return;
+    const onKey = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (live || event.ctrlKey || event.altKey || event.metaKey) return;
+      if (target && ["INPUT", "SELECT", "TEXTAREA"].includes(target.tagName)) return;
+      const slot = Number(event.key);
+      if (slot >= 1 && slot <= slots.length) setVoiceId(slots[slot - 1].id);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [visible, live, slots]);
 
   // Device labels are only populated once the page holds microphone permission.
   const refreshDevices = async () => {
@@ -614,14 +655,97 @@ export function RealtimePage({ online }: Props) {
     );
   }
 
+  const liveVoice = voices.find((voice) => voice.id === voiceId);
+
+  // The tray drives the same start and stop as the buttons. A ref keeps the
+  // listeners on the latest closures without re-subscribing every render.
+  const trayActions = useRef({ start, stop, live, busy, finishing, voiceId });
+  trayActions.current = { start, stop, live, busy, finishing, voiceId };
+  useEffect(() => {
+    const subscriptions = [
+      listen("tray-toggle-live", () => {
+        const current = trayActions.current;
+        if (current.live) {
+          if (!current.finishing) void current.stop(true);
+        } else if (!current.busy && current.voiceId) {
+          void current.start();
+        }
+      }),
+      listen<string>("tray-voice", (event) => {
+        if (!trayActions.current.live) setVoiceId(event.payload);
+      }),
+    ];
+    return () => subscriptions.forEach((subscription) => void subscription.then((unlisten) => unlisten()));
+  }, []);
+  useEffect(() => {
+    invoke("tray_update", {
+      voices: slots.map((voice) => ({ id: voice.id, name: voice.name })),
+      selected: voiceId || null,
+      live,
+      liveName: live ? (liveVoice?.name ?? null) : null,
+    }).catch(() => undefined);
+  }, [slots, voiceId, live, liveVoice?.name]);
+
   return (
     <div className="page">
-      <div className="eyebrow">LIVE</div>
-      <h1>Realtime</h1>
-      <p className="lede">
-        Your microphone is converted on the GPU and played into a virtual cable, so Discord, Zoom and OBS can use it
-        as their microphone.
-      </p>
+      <div className="page-head">
+        <div>
+          <div className="eyebrow">Live</div>
+          <h1>Realtime</h1>
+          <p className="lede">
+            Your microphone is converted on the GPU and played into a virtual cable, so Discord, Zoom, OBS and games hear
+            the new voice.
+          </p>
+        </div>
+      </div>
+
+      {live && (
+        <div className="card glow" style={{ display: "grid", gridTemplateColumns: "auto 1fr auto", gap: 18, alignItems: "center" }}>
+          <div className="voice-avatar" style={{ width: 54, height: 54, fontSize: 20, background: liveVoice ? voiceColour(liveVoice.id) : undefined }}>
+            {liveVoice?.name.slice(0, 1).toUpperCase() ?? "•"}
+          </div>
+          <div style={{ minWidth: 0 }}>
+            <div className="live-banner" style={{ display: "inline-flex", padding: "4px 10px", marginBottom: 6 }}>
+              <span className="status-dot" /> LIVE · {Math.floor(uptime / 60)}:{String(uptime % 60).padStart(2, "0")}
+            </div>
+            <div style={{ fontSize: 18, fontWeight: 700 }}>{liveVoice?.name ?? "Converting"}</div>
+            <div className="small muted">
+              {estimatedLatency ? `≈ ${estimatedLatency} ms end to end` : "measuring latency…"} · {stats?.dropped_frames ? `${stats.dropped_frames} drops` : "no drops"} · link {linkState}
+            </div>
+            <div style={{ marginTop: 8, maxWidth: 420 }}>
+              <Sparkline values={latencyHistory} />
+              <div className="small dim">GPU inference per block (ms)</div>
+            </div>
+          </div>
+          <button className="danger-btn big" disabled={finishing} onClick={() => void stop(true)}>
+            {finishing ? <span className="spinner" /> : <Icon name="stop" size={14} />} {finishing ? "Finishing…" : "Stop"}
+          </button>
+        </div>
+      )}
+
+      {slots.length > 0 && (
+        <div className="card">
+          <div className="card-head">
+            <span className="step"><Icon name="star" size={14} /></span>
+            <div>
+              <h2>Quick slots</h2>
+              <p>Press 1–{slots.length} to pick a voice. Star voices in the library to put them first.</p>
+            </div>
+          </div>
+          <div className="slot-grid">
+            {slots.map((voice, index) => (
+              <button key={voice.id} className={`slot ${voiceId === voice.id ? "on" : ""}`} disabled={live} onClick={() => setVoiceId(voice.id)}>
+                <kbd>{index + 1}</kbd>
+                <span className="voice-avatar" style={{ width: 24, height: 24, fontSize: 11, borderRadius: 7, background: voiceColour(voice.id) }}>
+                  {voice.name.slice(0, 1).toUpperCase()}
+                </span>
+                <span>{voice.name}</span>
+                {meta[voice.id]?.favourite && <Badge tone="warn">★</Badge>}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
 
       <section className="panel">
         <div className="panel-head">
