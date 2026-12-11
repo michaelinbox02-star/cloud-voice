@@ -107,3 +107,17 @@ the tests that separate them are in
 - Portable executable: 12,033,024 bytes, SHA-256
   `253D56C73B880150BA46F905737A1AA007FBF18C037385968404E0834A535D4B`.
   Desktop-only; the worker pin is unchanged (`3328ce4`).
+
+## 2026-12-11 — native runtime, rental rebuild, This PC, OpenVoice, redesign
+
+Worker revision `8690060b1c1a0659ff878cbf307c7a6d6f7bec15` (not yet pushed to GitHub).
+
+| Field | Value |
+| --- | --- |
+| Path | `desktop/src-tauri/target/release/cloud-voice-studio.exe` |
+| Size | 12,879,360 bytes |
+| SHA-256 | `405A13AB8134FB98D58222F1E2B7179388234E688FC3AAFE0CD0BB6066BBBDB8` |
+| Installer pin | `WORKER_RELEASE = 8690060b1c1a0659ff878cbf307c7a6d6f7bec15` |
+
+Verified: all Rust tests (22, live ones included) and Python tests (33); native API
+and OpenVoice installs on this PC (CPU); the exe carries the new pin.
