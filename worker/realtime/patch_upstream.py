@@ -7,10 +7,11 @@ full even though inference produced it. The worker keeps the upstream model and
 SOLA path, but omits the unused VAD load and per-block computation as well.
 """
 
+import sys
 from pathlib import Path
 
 
-source = Path("/opt/seed-vc-realtime/realtime_vc_engine.py")
+source = Path(sys.argv[1] if len(sys.argv) > 1 else "/opt/seed-vc-realtime") / "realtime_vc_engine.py"
 model_load = '        self.vad_model = AutoModel(model="fsmn-vad", model_revision="v2.0.4", disable_pbar=True, log_level="ERROR", disable_update=True)\n'
 vad_start = "        # VAD Processing\n"
 preprocessing_start = "        # Preprocessing\n"

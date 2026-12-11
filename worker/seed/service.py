@@ -17,7 +17,8 @@ from pathlib import Path
 from fastapi import Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
-os.chdir("/opt/seed-vc")
+ENGINE_HOME = Path(os.environ.get("CLOUD_VOICE_ENGINE_HOME", "/opt/seed-vc")).resolve()
+os.chdir(ENGINE_HOME)
 
 DATA_ROOT = Path(os.environ.get("CLOUD_VOICE_DATA_ROOT", "/data")).resolve()
 ALLOWED_SUFFIXES = {".wav", ".flac", ".mp3", ".m4a", ".ogg", ".opus", ".aac"}

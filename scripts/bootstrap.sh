@@ -35,6 +35,117 @@ restart_docker_service() {
     echo "Docker config changed but no service manager is available; restart it manually if the GPU is not visible." >&2
   fi
 }
+# Two ways to run the engines. Docker needs a real (virtual) machine; inside a
+# container, such as a Vast.ai container instance, Docker cannot start, so the
+# engines run natively in per-engine Python environments instead.
+runtime="${CLOUD_VOICE_RUNTIME:-auto}"
+if [[ "${runtime}" == "auto" ]]; then
+  runtime="docker"
+  if [[ -f /.dockerenv || -f /run/.containerenv ]] \
+    || grep -qaE '/(docker|containerd|kubepods|lxc)' /proc/1/cgroup 2>/dev/null; then
+    runtime="native"
+  elif command -v systemd-detect-virt >/dev/null 2>&1 && systemd-detect-virt --container >/dev/null 2>&1; then
+    runtime="native"
+  fi
+fi
+if [[ "${runtime}" != "docker" && "${runtime}" != "native" ]]; then
+  echo "CLOUD_VOICE_RUNTIME must be docker, native or auto; got '${runtime}'." >&2
+  exit 1
+fi
+echo "Worker runtime: ${runtime}"
+
+report_health() {
+  local logs_hint="$1"
+
+  api_token="$(sed -n 's/^CLOUD_VOICE_API_TOKEN=//p' "${repo_dir}/.env")"
+  api_ready="no"
+  for _ in {1..40}; do
+    if curl --silent --fail -H "Authorization: Bearer ${api_token}" http://127.0.0.1:8765/v1/health; then
+      printf '\nControl plane health check passed.\n'
+      api_ready="yes"
+      break
+    fi
+    sleep 3
+  done
+  if [[ "${api_ready}" != "yes" ]]; then
+    echo "Control plane failed to become healthy; ${logs_hint}" >&2
+    return 1
+  fi
+
+  # Startup tasks perform the first load. These requests also retry a failed load
+  # after the API is reachable, without making provisioning wait for downloads.
+  for engine in seed-vc rvc tts; do
+    nohup curl --silent --fail --max-time 1800 \
+      -H "Authorization: Bearer ${api_token}" \
+      -X POST "http://127.0.0.1:8765/v1/engines/${engine}/warmup" \
+      >/dev/null 2>&1 </dev/null &
+    disown
+  done
+
+  # Engine containers pull multi-gigabyte checkpoints on first start. Report
+  # status without blocking, so provisioning still succeeds on a slow link.
+  engine_token="$(sed -n 's/^CLOUD_VOICE_ENGINE_TOKEN=//p' "${repo_dir}/.env")"
+  seed_ready="no"
+  for _ in {1..10}; do
+    if curl --silent --fail -H "Authorization: Bearer ${engine_token}" http://127.0.0.1:8790/health >/dev/null; then
+      seed_ready="yes"
+      break
+    fi
+    sleep 3
+  done
+
+  realtime_ready="no"
+  for _ in {1..10}; do
+    if curl --silent --fail http://127.0.0.1:8791/health >/dev/null; then
+      realtime_ready="yes"
+      break
+    fi
+    sleep 3
+  done
+
+  printf '\nControl plane: healthy\nSeed-VC responding: %s\nRealtime responding: %s\n' "${seed_ready}" "${realtime_ready}"
+  if [[ "${seed_ready}" != "yes" || "${realtime_ready}" != "yes" ]]; then
+    printf 'Engines download models on first start. %s\n' "${logs_hint}"
+  fi
+}
+
+
+if [[ "${runtime}" == "native" ]]; then
+  native_root="${CLOUD_VOICE_HOME:-$HOME/cloud-voice-runtime}"
+  touch "${repo_dir}/.env"
+  chmod 600 "${repo_dir}/.env"
+  bash "${repo_dir}/scripts/native-install.sh" --root "${native_root}" --env-file "${repo_dir}/.env" \
+    ${CLOUD_VOICE_ENGINES:+--engines "${CLOUD_VOICE_ENGINES}"}
+  native_python="${native_root}/envs/api/bin/python"
+  # Restart so an upgrade takes effect; a fresh install simply starts.
+  "${native_python}" "${native_root}/bin/supervisor.py" --root "${native_root}" --stop || true
+  if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]] && [[ "$(id -u)" -eq 0 ]]; then
+    cat > /etc/systemd/system/cloud-voice.service <<UNIT
+[Unit]
+Description=Cloud Voice Studio worker
+After=network-online.target
+
+[Service]
+ExecStart=${native_python} ${native_root}/bin/supervisor.py --root ${native_root}
+ExecStop=${native_python} ${native_root}/bin/supervisor.py --root ${native_root} --stop
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+    systemctl daemon-reload
+    systemctl enable --now cloud-voice.service
+    systemctl restart cloud-voice.service
+  else
+    # Containers have no service manager. A rented container's on-start
+    # command runs start.sh again after the instance restarts.
+    "${native_root}/start.sh"
+  fi
+  report_health "Engine logs are in ${native_root}/logs."
+  exit $?
+fi
+
 # Every engine runs inside its own container, so the host distribution only has
 # to provide a driver, Docker and the NVIDIA runtime. Ubuntu 24.04 is what this
 # was built against; anything else Debian-family is accepted with a warning
@@ -211,54 +322,4 @@ chmod 600 "${repo_dir}/.env"
 
 cd "${repo_dir}"
 "${SUDO[@]}" docker compose --env-file .env -f worker/compose.yaml up -d --build
-
-api_token="$(sed -n 's/^CLOUD_VOICE_API_TOKEN=//p' .env)"
-api_ready="no"
-for _ in {1..40}; do
-  if curl --silent --fail -H "Authorization: Bearer ${api_token}" http://127.0.0.1:8765/v1/health; then
-    printf '\nControl plane health check passed.\n'
-    api_ready="yes"
-    break
-  fi
-  sleep 3
-done
-if [[ "${api_ready}" != "yes" ]]; then
-  echo "Control plane failed to become healthy; inspect docker compose logs." >&2
-  exit 1
-fi
-
-# Startup tasks perform the first load. These requests also retry a failed load
-# after the API is reachable, without making provisioning wait for downloads.
-for engine in seed-vc rvc tts; do
-  nohup curl --silent --fail --max-time 1800 \
-    -H "Authorization: Bearer ${api_token}" \
-    -X POST "http://127.0.0.1:8765/v1/engines/${engine}/warmup" \
-    >/dev/null 2>&1 </dev/null &
-  disown
-done
-
-# Engine containers pull multi-gigabyte checkpoints on first start. Report
-# status without blocking, so provisioning still succeeds on a slow link.
-engine_token="$(sed -n 's/^CLOUD_VOICE_ENGINE_TOKEN=//p' .env)"
-seed_ready="no"
-for _ in {1..10}; do
-  if curl --silent --fail -H "Authorization: Bearer ${engine_token}" http://127.0.0.1:8790/health >/dev/null; then
-    seed_ready="yes"
-    break
-  fi
-  sleep 3
-done
-
-realtime_ready="no"
-for _ in {1..10}; do
-  if curl --silent --fail http://127.0.0.1:8791/health >/dev/null; then
-    realtime_ready="yes"
-    break
-  fi
-  sleep 3
-done
-
-printf '\nControl plane: healthy\nSeed-VC responding: %s\nRealtime responding: %s\n' "${seed_ready}" "${realtime_ready}"
-if [[ "${seed_ready}" != "yes" || "${realtime_ready}" != "yes" ]]; then
-  printf 'Engines download models on first start. Check the service logs with: docker compose -f worker/compose.yaml logs\n'
-fi
+report_health "Check the service logs with: docker compose -f worker/compose.yaml logs"

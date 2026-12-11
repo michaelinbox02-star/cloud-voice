@@ -7,9 +7,11 @@ delegated to isolated engine services over the internal Docker network.
 from __future__ import annotations
 
 import json
+import os
 import time
 import shutil
 import subprocess
+import sys
 import tarfile
 import zipfile
 from contextlib import asynccontextmanager
@@ -42,29 +44,62 @@ app = FastAPI(
 )
 
 
-def gpu_info() -> list[dict[str, str]]:
-    result = subprocess.run(
-        ["nvidia-smi", "--query-gpu=name,driver_version,memory.total,memory.used", "--format=csv,noheader,nounits"],
-        capture_output=True,
-        text=True,
-        timeout=5,
-        check=False,
-    )
+GPU_FIELDS = ("name", "driver_version", "memory.total", "memory.used", "utilization.gpu", "temperature.gpu", "power.draw")
+
+
+def _number(value: str) -> float | None:
+    try:
+        return float(value)
+    except ValueError:
+        return None
+
+
+def gpu_info() -> list[dict]:
+    """Live GPU telemetry; an empty list when no NVIDIA driver is present."""
+    try:
+        result = subprocess.run(
+            ["nvidia-smi", f"--query-gpu={','.join(GPU_FIELDS)}", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
     if result.returncode != 0:
         return []
     devices = []
     for line in result.stdout.splitlines():
         values = [value.strip() for value in line.split(",")]
-        if len(values) == 4:
+        if len(values) == len(GPU_FIELDS):
             devices.append(
                 {
                     "name": values[0],
                     "driver": values[1],
                     "memory_total_mib": values[2],
                     "memory_used_mib": values[3],
+                    "utilization_percent": _number(values[4]),
+                    "temperature_c": _number(values[5]),
+                    "power_watts": _number(values[6]),
                 }
             )
     return devices
+
+
+def runtime_info() -> dict:
+    """How this worker runs, plus per-engine process state for native installs."""
+    info: dict = {"kind": os.environ.get("CLOUD_VOICE_RUNTIME", "docker"), "platform": sys.platform}
+    status_path = os.environ.get("CLOUD_VOICE_SUPERVISOR_STATUS")
+    if status_path:
+        try:
+            state = json.loads(Path(status_path).read_text())
+            info["processes"] = [
+                {key: engine.get(key) for key in ("name", "running", "uptime_seconds", "restarts", "last_exit")}
+                for engine in state.get("engines", [])
+            ]
+        except (OSError, ValueError):
+            info["processes"] = []
+    return info
 
 
 def disk_info() -> dict[str, int]:
@@ -153,6 +188,7 @@ def system() -> dict:
         "disk": disk_info(),
         "engines": statuses,
         "voices": len(db.list_voices()),
+        "runtime": runtime_info(),
     }
 
 

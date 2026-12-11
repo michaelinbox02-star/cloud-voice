@@ -12,7 +12,6 @@ to the host's public address, which is why the container uses host networking.
 from __future__ import annotations
 
 import asyncio
-import fcntl
 import hashlib
 import hmac
 import json
@@ -30,8 +29,10 @@ from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
 
 from engine import StreamingConverter, resample
+from filelock import lock_exclusive, try_lock_exclusive, unlock
 
-os.chdir("/opt/seed-vc-realtime")
+ENGINE_HOME = Path(os.environ.get("CLOUD_VOICE_ENGINE_HOME", "/opt/seed-vc-realtime")).resolve()
+os.chdir(ENGINE_HOME)
 
 DATA_ROOT = Path(os.environ.get("CLOUD_VOICE_DATA_ROOT", "/data")).resolve()
 TICKET_DIR = DATA_ROOT / "realtime-sessions"
@@ -125,16 +126,14 @@ class GpuLease:
         self.handle = path.open("r+b")
 
     def acquire(self) -> bool:
-        try:
-            fcntl.flock(self.handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if try_lock_exclusive(self.handle):
             return True
-        except BlockingIOError:
-            self.close()
-            return False
+        self.handle.close()
+        return False
 
     def close(self) -> None:
         if not self.handle.closed:
-            fcntl.flock(self.handle.fileno(), fcntl.LOCK_UN)
+            unlock(self.handle)
             self.handle.close()
 
 
@@ -165,7 +164,7 @@ async def _warm_on_boot() -> None:
             return
         lease = GpuLease()
         try:
-            await asyncio.to_thread(fcntl.flock, lease.handle.fileno(), fcntl.LOCK_EX)
+            await asyncio.to_thread(lock_exclusive, lease.handle)
             await ensure_runtime(ticket)
         finally:
             lease.close()

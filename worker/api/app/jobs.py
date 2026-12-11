@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import fcntl
 import os
 import shutil
 import subprocess
@@ -12,6 +11,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
 from . import config, db, engines
+from .filelock import lock_exclusive, unlock
 
 _executors = {
     "gpu": ThreadPoolExecutor(max_workers=1, thread_name_prefix="cloud-voice-gpu"),
@@ -38,11 +38,11 @@ def gpu_lease():
         # Owned by another user; fall through and let open() report if unreadable.
         pass
     with path.open("r+b") as handle:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        lock_exclusive(handle)
         try:
             yield
         finally:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            unlock(handle)
 
 
 def run_in_lane(lane: str, work):

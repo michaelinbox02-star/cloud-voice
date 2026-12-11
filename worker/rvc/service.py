@@ -11,6 +11,7 @@ import os
 import random
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from contextlib import asynccontextmanager
@@ -21,7 +22,8 @@ from pydantic import BaseModel, Field
 
 import assets as asset_tools
 
-os.chdir("/opt/rvc")
+ENGINE_HOME = Path(os.environ.get("CLOUD_VOICE_ENGINE_HOME", "/opt/rvc")).resolve()
+os.chdir(ENGINE_HOME)
 
 DATA_ROOT = Path(os.environ.get("CLOUD_VOICE_DATA_ROOT", "/data")).resolve()
 ENGINE_TOKEN = os.environ.get("CLOUD_VOICE_ENGINE_TOKEN", "")
@@ -86,10 +88,10 @@ def run(command: list[str], timeout: int = 7200) -> tuple[str, float]:
     began = time.perf_counter()
     # The training scripts are invoked as files, so Python puts their own folder
     # on sys.path rather than the project root; give them the root explicitly.
-    environment = {**os.environ, "PYTHONPATH": "/opt/rvc"}
+    environment = {**os.environ, "PYTHONPATH": str(ENGINE_HOME)}
     result = subprocess.run(
         command,
-        cwd="/opt/rvc",
+        cwd=str(ENGINE_HOME),
         env=environment,
         capture_output=True,
         text=True,
@@ -119,7 +121,7 @@ def build_filelist(log_dir: Path, sample_rate: str, f0: bool, speaker_id: int = 
     features = log_dir / "3_feature768"
     f0_dir = log_dir / "2a_f0"
     f0_nsf = log_dir / "2b-f0nsf"
-    mute_root = Path("/opt/rvc/logs/mute")
+    mute_root = ENGINE_HOME / "logs" / "mute"
 
     names = sorted(path.stem for path in gt.glob("*.wav") if path.stem != "mute")
     if not names:
@@ -211,7 +213,7 @@ def convert(request: ConvertRequest) -> dict:
     warmup_assets()
 
     command = [
-        "python",
+        sys.executable,
         "-m",
         "infer.cli",
         "--model",
@@ -275,7 +277,7 @@ def train(request: TrainRequest) -> dict:
 
     warmup_assets()
 
-    log_dir = Path("/opt/rvc/logs") / experiment
+    log_dir = ENGINE_HOME / "logs" / experiment
     if log_dir.exists():
         shutil.rmtree(log_dir)
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -289,22 +291,22 @@ def train(request: TrainRequest) -> dict:
     # 1. Slice and normalise the dataset.
     step(
         "preprocess",
-        ["python", "-m", "train.preprocess", str(dataset), "40000", "8", str(log_dir), "False", "3.7"],
+        [sys.executable, "-m", "train.preprocess", str(dataset), "40000", "8", str(log_dir), "False", "3.7"],
     )
     # 2. Pitch track, then 3. content features, both on the GPU.
     step(
         "extract_f0",
-        ["python", "-m", "train.dataset.extract_f0", "cuda", "1", "0", "0", str(log_dir), "true"],
+        [sys.executable, "-m", "train.dataset.extract_f0", "cuda", "1", "0", "0", str(log_dir), "true"],
     )
     step(
         "extract_hubert",
-        ["python", "-m", "train.dataset.extract_hubert_feature", "cuda:0", "1", "0", "0", str(log_dir), "v2", "true"],
+        [sys.executable, "-m", "train.dataset.extract_hubert_feature", "cuda:0", "1", "0", "0", str(log_dir), "v2", "true"],
     )
 
     # 4. train.py expects config.json beside filelist.txt. The WebUI picks a
     # shipped template: v2 uses configs/v1 for 40k and configs/v2 otherwise.
     template = "v1" if request.sample_rate_option == "40k" else "v2"
-    template_path = Path("/opt/rvc/configs") / template / f"{request.sample_rate_option}.json"
+    template_path = ENGINE_HOME / "configs" / template / f"{request.sample_rate_option}.json"
     if not template_path.is_file():
         raise HTTPException(status_code=500, detail=f"Missing training template: {template_path}")
     config = json.loads(template_path.read_text())
@@ -314,13 +316,13 @@ def train(request: TrainRequest) -> dict:
     slices = build_filelist(log_dir, request.sample_rate_option, request.f0)
     steps.append({"step": "filelist", "slices": slices})
 
-    pretrained = "/opt/rvc/assets/pretrained_v2/f0G40k.pth" if request.f0 else "/opt/rvc/assets/pretrained_v2/G40k.pth"
+    pretrained = str(ENGINE_HOME / "assets" / "pretrained_v2/f0G40k.pth") if request.f0 else str(ENGINE_HOME / "assets" / "pretrained_v2/G40k.pth")
 
     # 5. Fine-tune. `-sw 1` also writes the inference-ready small model.
     step(
         "train",
         [
-            "python",
+            sys.executable,
             "-m",
             "train.train",
             "-e",
@@ -340,7 +342,7 @@ def train(request: TrainRequest) -> dict:
             "-pg",
             pretrained,
             "-pd",
-            "/opt/rvc/assets/pretrained_v2/f0D40k.pth" if request.f0 else "/opt/rvc/assets/pretrained_v2/D40k.pth",
+            str(ENGINE_HOME / "assets" / "pretrained_v2/f0D40k.pth") if request.f0 else str(ENGINE_HOME / "assets" / "pretrained_v2/D40k.pth"),
             "-l",
             "0",
             "-c",
@@ -354,7 +356,7 @@ def train(request: TrainRequest) -> dict:
     # 6. Retrieval index over the extracted features.
     step(
         "train_index",
-        ["python", "-m", "train.train_index", experiment, "v2", "/opt/rvc/assets/indices", "8", "single"],
+        [sys.executable, "-m", "train.train_index", experiment, "v2", str(ENGINE_HOME / "assets" / "indices"), "8", "single"],
     )
 
     weights = sorted((asset_tools.ASSETS / "weights").glob("*.pth"), key=lambda p: p.stat().st_mtime, reverse=True)

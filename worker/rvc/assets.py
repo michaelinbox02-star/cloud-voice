@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import zipfile
 from pathlib import Path
@@ -9,7 +10,8 @@ from pathlib import Path
 from huggingface_hub import hf_hub_download
 
 REPO = "lj1995/VoiceConversionWebUI"
-ROOT = Path("/opt/rvc")
+ROOT = Path(os.environ.get("CLOUD_VOICE_ENGINE_HOME", "/opt/rvc")).resolve()
+HF_CACHE = str(ROOT / ".hf")
 ASSETS = ROOT / "assets"
 
 INFERENCE_FILES = [
@@ -32,7 +34,7 @@ def _fetch(remote: str, relative: str) -> None:
     if destination.is_file() and destination.stat().st_size > 0:
         return
     destination.parent.mkdir(parents=True, exist_ok=True)
-    cached = hf_hub_download(repo_id=REPO, filename=remote, cache_dir="/opt/rvc/.hf")
+    cached = hf_hub_download(repo_id=REPO, filename=remote, cache_dir=HF_CACHE)
     shutil.copyfile(cached, destination)
 
 
@@ -47,7 +49,7 @@ def prepare(training: bool = False) -> dict:
     if training:
         mute_dir = ROOT / "logs" / "mute"
         if not mute_dir.is_dir() or not any(mute_dir.iterdir()):
-            cache = hf_hub_download(repo_id=REPO, filename="mute.zip", cache_dir="/opt/rvc/.hf")
+            cache = hf_hub_download(repo_id=REPO, filename="mute.zip", cache_dir=HF_CACHE)
             with zipfile.ZipFile(cache) as archive:
                 archive.extractall(ROOT / "logs")
 
