@@ -8,6 +8,73 @@ Status labels: **Done** means built and compiled in this pass. **Proposed** mean
 
 ---
 
+## 0. Second pass, 11 December 2026 (supersedes older statements below)
+
+Pinned worker: `8690060`. Everything here is committed; nothing is pushed yet (see the note in
+`NEXT-AGENT-INSTRUCTIONS.md`).
+
+### 0.1 Native runtime (Done, verified on Windows)
+
+`worker/native/install.py`, `worker/native/supervisor.py`, `scripts/native-install.{sh,ps1}`.
+
+- Each engine gets its own Python environment (uv supplies Python 3.10/3.11/3.12) under one root folder, which also
+  holds models, caches, logs and data. PyTorch comes from the CUDA index that matches the GPU (cu121, or cu128 for
+  compute capability above 9.0).
+- Upstream sources download as pinned GitHub archives; no git needed. Downloaded models survive source upgrades.
+- The supervisor starts every engine, restarts crashed ones with backoff, writes `supervisor.json`, refuses a second
+  copy, and ties the engines' lifetime to its own (Windows job object, Linux parent-death signal).
+- `bootstrap.sh` picks the native runtime automatically inside containers; `CLOUD_VOICE_RUNTIME` overrides it.
+- Found and fixed while testing: uv's Windows launcher hard-codes a Python version link that can disappear, which
+  broke an environment. Environments are now made with CPython's own `venv` from the concrete interpreter folder,
+  and older ones are rebuilt automatically.
+- Verified: API install, supervisor start, single instance, crash restart, clean stop, children killed on a hard kill,
+  and the Rust end-to-end client test against it.
+
+### 0.2 Rentals (Done; live rental not yet run)
+
+- The root cause of "Connection to UNKNOWN port -1": the app sent run type `ssh_direct`, which Vast does not
+  recognise (its CLI sends `ssh_direc ssh_proxy`), so no direct port was set up; and it connected through Vast's relay
+  before the machine accepted SSH.
+- One-click launch: rent, boot, SSH ready (direct port first, then relay, with retries and key re-attach), install,
+  connect, load models, restore the last backup. Progress survives page switches; boot logs are one click away.
+- Containers are the default (`vastai/base-image:cuda-12.4.1-auto`, any GPU, minutes to boot) and install the native
+  runtime; VMs remain available for the Docker engines. An on-start command restarts the worker after a reboot.
+- Presets (Realtime, Best value, Training, Cheapest), value scores, ready-time estimates, and a confirmation showing
+  hourly, storage and download costs.
+- Cost guard: stop after N idle minutes (from the worker's new `/v1/activity`), or at a spend cap. Quitting the app,
+  from the window or the tray, asks whether to stop rentals still billing. Destroy backs voices up to this PC first.
+
+### 0.3 This PC (Done; not run on an NVIDIA GPU)
+
+- Native Windows mode (default): drive picker with free space, file system and USB detection (FAT32 and low space
+  refused, exFAT and USB warned), any folder via a dialog, progress from the installer, start/stop/status, stop on
+  exit (configurable) and a storage report with clearable cache and logs.
+- WSL2 mode remains; a freshly added Ubuntu is moved to the chosen drive with `wsl --manage --move`.
+- Verified: drive listing and the installer's download-and-unpack stage, by tests.
+
+### 0.4 OpenVoice (Done, verified on CPU)
+
+`worker/openvoice/`. OpenVoice V2 converter plus MeloTTS, pinned commits, checkpoints from `myshell-ai/OpenVoiceV2`
+on Hugging Face at a pinned revision, watermark off. Upstream code is used from the path rather than pip-installed,
+because its pins drag in Gradio and Whisper. librosa 0.9 and numpy below 1.24 are required (OpenVoice calls the mel
+filter positionally). An upstream bug that rejects `enable_watermark` is worked around.
+
+- Voice to Voice: "Fast · OpenVoice" for any reference voice, with a strength slider.
+- Text to Speech: "OpenVoice" reader in EN (five accents), ES, FR, ZH, JP, KR, cloned onto the chosen voice.
+- Native installs include it as an optional engine; Docker workers enable it with `--profile openvoice`.
+- Verified on this PC's CPU: conversion, English speech and Japanese speech all produced audio.
+
+### 0.5 Interface (Done, checked in the browser preview)
+
+New design system (dark and light), home dashboard with live GPU telemetry, first-run wizard, Ctrl+K command palette,
+jobs drawer, toasts, voice library cards with stars, tags and A/B comparison, realtime quick slots on keys 1–9 and a
+latency graph, and a tray menu to go live, stop and switch voices. Leaving the Realtime page no longer cuts a live
+session's audio. The realtime audio graph itself is unchanged, as `NEXT-AGENT-INSTRUCTIONS.md` requires.
+
+Not built: push-to-talk and a bypass key. Both change the realtime audio graph, which must wait for one live run.
+
+---
+
 ## 1. Built in this pass
 
 ### 1.1 Connection fixes (Done)

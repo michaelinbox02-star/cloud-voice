@@ -6,6 +6,19 @@ This is the only current handoff. It replaces `handoff.md` and `HANDOFF-2026-09-
 
 Stabilize the existing product before adding features. Preserve working voice conversion, make job state safe when the user changes GPU workers, and make realtime transport predictable. Do not expand the branded microphone, TURN, tunnel, or scheduling work until the relevant failure is reproduced on the current host.
 
+## Update 2026-12-11, second pass (read first)
+
+- The installer pins worker `8690060`. **That commit, and the three before it, are not on GitHub yet.** Rentals,
+  servers and the native Windows installer all fetch the pinned commit from GitHub, so every remote or native
+  install fails until `main` is pushed. The owner will push after signing in as `michaelinbox02-star`; do not push
+  before they say so.
+- New: native runtime (`worker/native/`), container rentals with readiness checks and a cost guard, native Windows
+  install on any drive, OpenVoice engine (optional), redesigned UI, tray menu. See `docs/UPGRADE-PLAN.md`, section 0.
+- Verified on this PC: native API install, supervisor restart and cleanup, OpenVoice conversion plus English and
+  Japanese speech (CPU build), all Rust and Python tests. Not verified: anything on a GPU, a live Vast rental.
+- The previous rental failure came from sending run type `ssh_direct` (Vast expects `ssh_direc ssh_proxy`) and from
+  connecting through the relay before SSH answered. Both are fixed.
+
 ## Update 2026-12-11 (supersedes the host details below)
 
 - The RTX 3090 host at 77.104.167.148:42407 refused connections on 2026-12-11; treat it as gone.

@@ -20,7 +20,7 @@ use tauri::{Emitter, Manager};
 use worker::{Connection, Tunnel};
 
 /// Worker revision the installer checks out. Bump after every worker change.
-pub(crate) const WORKER_RELEASE: &str = "3328ce4f447a66927c58ce729317866393c9c755";
+pub(crate) const WORKER_RELEASE: &str = "8690060b1c1a0659ff878cbf307c7a6d6f7bec15";
 
 const KEYRING_SERVICE: &str = "cloud-voice-studio";
 

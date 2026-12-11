@@ -22,11 +22,17 @@ interface. Every model runs on the rented GPU.
   on the GPU.
 - **Text to speech** — Kokoro reads the script and can pass the result through
   any stored voice, exported as WAV, FLAC or MP3.
-- **Rent GPU (Vast.ai)** — link an API key, search VM-capable offers, rent,
-  start, stop and destroy instances, then install and connect from the Server
-  page. Written against Vast's API documentation; not yet exercised live.
-- **Run locally** — install the same worker in WSL2 on this PC's NVIDIA GPU and
-  connect over loopback without SSH. Built but not yet run on real hardware.
+- **OpenVoice** (optional engine) — converts any reference voice in seconds, and
+  speaks English, Spanish, French, Chinese, Japanese and Korean in a cloned voice.
+- **Rent GPU (Vast.ai)** — one click rents a machine, waits until SSH really
+  answers, installs the worker, connects, loads models and restores your last
+  backup. Container rentals (any GPU, fast boot) or VMs (Docker). A cost guard
+  stops idle or over-budget rentals, and quitting asks before leaving one billing.
+- **This PC** — install natively on Windows (no WSL, no Docker) into any folder
+  or drive, external ones included, or in WSL2. Includes a storage report.
+- **Native runtime** — `worker/native/` runs every engine in its own Python
+  environment under one folder, managed by a supervisor; used in containers, on
+  Linux without Docker and on Windows.
 - **Backup and restore** — the whole voice library, including RVC models, moves
   between workers in one archive.
 - **Provisioning** — `scripts/bootstrap.sh` turns a clean Ubuntu 24.04 server
