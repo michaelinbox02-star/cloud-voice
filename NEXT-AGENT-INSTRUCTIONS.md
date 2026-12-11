@@ -6,6 +6,14 @@ This is the only current handoff. It replaces `handoff.md` and `HANDOFF-2026-09-
 
 Stabilize the existing product before adding features. Preserve working voice conversion, make job state safe when the user changes GPU workers, and make realtime transport predictable. Do not expand the branded microphone, TURN, tunnel, or scheduling work until the relevant failure is reproduced on the current host.
 
+## Update 2026-12-11 (supersedes the host details below)
+
+- The RTX 3090 host at 77.104.167.148:42407 refused connections on 2026-12-11; treat it as gone.
+- The installer now pins worker `3328ce4`, which adds Vast.ai rental, the local WSL2 worker, merge-on-restore,
+  safe extraction and disk checks. See `docs/UPGRADE-PLAN.md` for what is verified and what is not.
+- Still outstanding: one live GPU run (conversion plus the realtime tunnel test below), a real Vast rental and a
+  real WSL install.
+
 ## Current repository and worker
 
 - Local branch: `main`, aligned with `origin/main` after this documentation correction. The foundational worker/code commit is `4edfcc0e78e6319da30b919fa77f8cbc734f7da7`; `ac624f2` pins the installer to it. The corrections are published on GitHub.

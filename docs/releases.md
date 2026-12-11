@@ -86,14 +86,12 @@ the tests that separate them are in
   requests. Credentials are keyed by `user@host:port`, a 401 at connect refetches
   the token, Forget host key was added, and Disconnect now stays disconnected.
 - The SSH install runs under `nohup` with a live log and Reattach.
-- Worker (not yet deployed): restore merges instead of overwriting, archive
-  extraction refuses links and caps datasets, and jobs check free disk first.
-  These reach a server only after they are committed and `WORKER_RELEASE` is
-  bumped to that commit.
+- Worker: restore merges instead of overwriting, archive extraction refuses
+  links and caps datasets, and jobs check free disk first. The installer pins
+  worker `3328ce4`. It must be pushed to GitHub before a server can install it.
 - Portable executable: `desktop/src-tauri/target/release/cloud-voice-studio.exe`,
   11,813,888 bytes, SHA-256
-  `EC63032CCB4842F0A78B818313E24B59816B517722864C6984F948DE0816C2A8`.
-  It still pins worker `4edfcc0`.
+  `B34043F96A88A12EE3F6D65EEAA03997CBE530439C0F5DA9D1E0B67A61B4C9EF`.
 - Tests: 14 Rust tests, including the Bash install-script tests, plus a Rust
   end-to-end test against the real API; 18 Python tests; `npm run build`.
 - No GPU conversion was run: the RTX 3090 host refused connections.
