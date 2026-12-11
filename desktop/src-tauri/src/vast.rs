@@ -39,6 +39,19 @@ fn entry() -> Result<keyring::Entry, String> {
         .map_err(|error| format!("Could not open the OS credential store: {error}"))
 }
 
+/// reqwest's top-level message ("error sending request") hides the cause;
+/// walk the source chain so DNS, TLS and proxy failures say what they are.
+fn describe(error: &reqwest::Error) -> String {
+    let mut text = error.to_string();
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        text.push_str(": ");
+        text.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    text
+}
+
 fn api_key() -> Result<String, String> {
     entry()?
         .get_password()
@@ -59,7 +72,7 @@ fn call(key: &str, method: reqwest::Method, url: &str, body: Option<&Value>) -> 
         if let Some(body) = body {
             request = request.json(body);
         }
-        let response = request.send().map_err(|error| format!("Could not reach Vast.ai: {error}"))?;
+        let response = request.send().map_err(|error| format!("Could not reach Vast.ai: {}", describe(&error)))?;
         let status = response.status();
         if status == reqwest::StatusCode::TOO_MANY_REQUESTS && attempt < 3 {
             std::thread::sleep(delay);
@@ -467,6 +480,15 @@ mod tests {
     fn keys_compare_without_comment() {
         assert!(same_key("ssh-ed25519 AAAA one", "ssh-ed25519 AAAA two"));
         assert!(!same_key("ssh-ed25519 AAAA", "ssh-ed25519 BBBB"));
+    }
+
+    /// Real HTTPS round trip: a dummy key must come back as a clear rejection,
+    /// which proves TLS, DNS and the endpoint path all work.
+    #[test]
+    #[ignore = "needs internet access"]
+    fn live_https_reaches_vast() {
+        let error = account_for("0000000000000000000000000000000000000000").err().expect("dummy key must be rejected");
+        assert!(error.contains("rejected the API key"), "{error}");
     }
 
     #[test]

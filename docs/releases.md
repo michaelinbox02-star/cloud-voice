@@ -95,3 +95,15 @@ the tests that separate them are in
 - Tests: 14 Rust tests, including the Bash install-script tests, plus a Rust
   end-to-end test against the real API; 18 Python tests; `npm run build`.
 - No GPU conversion was run: the RTX 3090 host refused connections.
+
+## 2026-12-11 — HTTPS for provider APIs
+
+- Fixed "Could not reach Vast.ai: error sending request". reqwest was built
+  without a TLS backend because the worker is only reached over plain HTTP
+  through the SSH tunnel. It now uses `native-tls` (Windows Schannel and the
+  Windows certificate store).
+- Network errors now include the underlying cause (DNS, TLS, proxy).
+- `vast::tests::live_https_reaches_vast` checks a real HTTPS round trip.
+- Portable executable: 12,033,024 bytes, SHA-256
+  `253D56C73B880150BA46F905737A1AA007FBF18C037385968404E0834A535D4B`.
+  Desktop-only; the worker pin is unchanged (`3328ce4`).
