@@ -114,10 +114,18 @@ impl Tunnel {
         }
     }
 
-    pub fn shutdown(self) {
-        let mut child = self.child.into_inner().unwrap_or_else(|error| error.into_inner());
+    pub fn shutdown(&self) {
+        let mut child = self.child.lock().unwrap_or_else(|error| error.into_inner());
         let _ = child.kill();
         let _ = child.wait();
+    }
+}
+
+/// Connections are shared through `Arc`, so the ssh process is ended when the
+/// last in-flight request lets go of it rather than by an explicit call alone.
+impl Drop for Tunnel {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -144,11 +152,24 @@ pub struct Connection {
     signaling_port: u16,
     token: String,
     client: reqwest::blocking::Client,
-    tunnel: Tunnel,
+    /// `None` for a local worker, whose ports are already on this machine's
+    /// loopback (WSL2 forwards them), so no SSH process is involved.
+    tunnel: Option<Tunnel>,
 }
 
 impl Connection {
     pub fn new(tunnel: Tunnel, token: String) -> Result<Self, String> {
+        let (api_port, signaling_port) = (tunnel.api_port, tunnel.signaling_port);
+        Self::build(api_port, signaling_port, token, Some(tunnel))
+    }
+
+    /// Reach a worker that listens on this machine's loopback, such as one
+    /// installed in WSL2 by the Local page.
+    pub fn direct(token: String) -> Result<Self, String> {
+        Self::build(REMOTE_API_PORT, REMOTE_SIGNALING_PORT, token, None)
+    }
+
+    fn build(api_port: u16, signaling_port: u16, token: String, tunnel: Option<Tunnel>) -> Result<Self, String> {
         let client = reqwest::blocking::Client::builder()
             // The tunnel is loopback-only; a system proxy must not intercept it.
             .no_proxy()
@@ -156,9 +177,9 @@ impl Connection {
             .build()
             .map_err(|error| error.to_string())?;
         let connection = Connection {
-            base_url: format!("http://127.0.0.1:{}", tunnel.api_port),
-            signaling_url: format!("http://127.0.0.1:{}", tunnel.signaling_port),
-            signaling_port: tunnel.signaling_port,
+            base_url: format!("http://127.0.0.1:{api_port}"),
+            signaling_url: format!("http://127.0.0.1:{signaling_port}"),
+            signaling_port,
             token,
             client,
             tunnel,
@@ -167,12 +188,14 @@ impl Connection {
         Ok(connection)
     }
 
-    pub fn shutdown(self) {
-        self.tunnel.shutdown();
+    pub fn shutdown(&self) {
+        if let Some(tunnel) = &self.tunnel {
+            tunnel.shutdown();
+        }
     }
 
     pub fn is_alive(&self) -> bool {
-        self.tunnel.is_alive()
+        self.tunnel.as_ref().map_or(true, Tunnel::is_alive)
     }
 
     /// Loopback port the desktop uses for realtime signalling and tunnelled audio.
@@ -302,5 +325,72 @@ fn describe_error(response: reqwest::blocking::Response) -> String {
         format!("Worker returned HTTP {status}")
     } else {
         format!("{detail} (HTTP {status})")
+    }
+}
+
+#[cfg(test)]
+mod e2e {
+    use super::*;
+    use std::sync::Arc;
+
+    /// Runs against a real worker API on 127.0.0.1:8765 (a local install, or
+    /// `uvicorn` started by hand) whose token is in CLOUD_VOICE_E2E_TOKEN.
+    #[test]
+    #[ignore = "needs a worker API listening on 127.0.0.1:8765"]
+    fn direct_connection_round_trip() {
+        let token = std::env::var("CLOUD_VOICE_E2E_TOKEN").expect("CLOUD_VOICE_E2E_TOKEN");
+        let connection = Arc::new(Connection::direct(token).expect("health check through the direct connection"));
+
+        let system = connection.request("GET", "/v1/system", None, Some(60)).expect("system");
+        assert!(system.get("engines").is_some(), "{system}");
+
+        // A large reference upload in one thread while another asks for job
+        // status: with the connection shared by Arc, neither waits for the other.
+        let directory = std::env::temp_dir().join(format!("cv-e2e-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let reference = directory.join("reference.wav");
+        std::fs::write(&reference, vec![0u8; 200 * 1024 * 1024]).unwrap();
+        let uploader = {
+            let connection = Arc::clone(&connection);
+            let reference = reference.clone();
+            std::thread::spawn(move || {
+                let started = Instant::now();
+                let voice = connection
+                    .request_multipart(
+                        "/v1/voices",
+                        vec![("name".into(), "E2E voice".into()), ("engine".into(), "seed-vc".into())],
+                        vec![("reference".into(), reference)],
+                        600,
+                    )
+                    .expect("voice upload");
+                (voice, started.elapsed())
+            })
+        };
+        std::thread::sleep(Duration::from_millis(150));
+        let poll_started = Instant::now();
+        connection.request("GET", "/v1/jobs?limit=5", None, Some(30)).expect("jobs during upload");
+        let poll_time = poll_started.elapsed();
+        let (voice, upload_time) = uploader.join().unwrap();
+        println!("upload {upload_time:?}, concurrent poll {poll_time:?}");
+        assert!(poll_time < upload_time, "status request waited for the upload");
+
+        let voice_id = voice["id"].as_str().unwrap().to_string();
+        let copy = directory.join("copy.wav");
+        connection
+            .download(&format!("/v1/voices/{voice_id}/reference"), &copy)
+            .expect("reference download");
+        assert_eq!(std::fs::metadata(&copy).unwrap().len(), 200 * 1024 * 1024);
+
+        let backup = directory.join("backup.tar.gz");
+        connection.download("/v1/backup", &backup).expect("backup download");
+        let restored = connection
+            .request_multipart("/v1/restore", Vec::new(), vec![("archive".into(), backup)], 600)
+            .expect("restore");
+        assert_eq!(restored["restored_voices"], 0, "restoring onto the same worker adds nothing: {restored}");
+
+        connection
+            .request("DELETE", &format!("/v1/voices/{voice_id}"), None, Some(30))
+            .expect("delete voice");
+        let _ = std::fs::remove_dir_all(&directory);
     }
 }

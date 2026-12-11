@@ -10,10 +10,12 @@ import { PlaceholderPage } from "./pages/PlaceholderPage";
 import { TtsPage } from "./pages/TtsPage";
 import { TrainingPage } from "./pages/TrainingPage";
 import { SettingsPage } from "./pages/SettingsPage";
+import { RentGpuPage } from "./pages/RentGpuPage";
+import { LocalPage } from "./pages/LocalPage";
 import { setJobScope } from "./jobStore";
 import "./style.css";
 
-type View = "realtime" | "voices" | "tts" | "voice-to-voice" | "training" | "server" | "settings";
+type View = "realtime" | "voices" | "tts" | "voice-to-voice" | "training" | "server" | "rent" | "local" | "settings";
 
 const defaultServer: ServerInput = {
   host: "",
@@ -24,6 +26,10 @@ const defaultServer: ServerInput = {
 };
 
 const storageKey = "cloud-voice-server";
+
+// Jobs used to be stored under one global key and could be polled against the
+// wrong worker. They are now stored per worker; drop the unscoped leftovers.
+localStorage.removeItem("cloud-voice-jobs");
 
 function loadServer(): ServerInput {
   try {
@@ -99,6 +105,8 @@ function App() {
       items: [
         { key: "training", label: "Training" },
         { key: "server", label: "Server" },
+        { key: "rent", label: "Rent GPU" },
+        { key: "local", label: "Run locally" },
         { key: "settings", label: "Settings" },
       ],
     },
@@ -170,6 +178,24 @@ function App() {
               setJobScope(null);
               setOnline(false);
               setSystem(null);
+            }}
+          />
+        )}
+        {view === "rent" && (
+          <RentGpuPage
+            onUseInstance={(target) => {
+              setServer({ ...server, ...target, keyPath: target.keyPath || server.keyPath });
+              setView("server");
+            }}
+          />
+        )}
+        {view === "local" && (
+          <LocalPage
+            repository={server.repository}
+            online={online}
+            onConnected={() => {
+              setJobScope("local@wsl");
+              void refresh();
             }}
           />
         )}

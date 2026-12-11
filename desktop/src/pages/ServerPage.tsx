@@ -1,6 +1,6 @@
-import { useState } from "react";
-import type { ServerInput, SystemInfo } from "../api";
-import { connectWorker, deployServer, disconnectWorker, probeServer } from "../api";
+import { useEffect, useRef, useState } from "react";
+import type { DeployStatus, ServerInput, SystemInfo } from "../api";
+import { connectWorker, deployReattach, deployStart, deployStatus, disconnectWorker, forgetHostKey, probeServer } from "../api";
 
 type Props = {
   server: ServerInput;
@@ -21,12 +21,60 @@ export function ServerPage({ server, setServer, online, system, onConnected, onD
   });
   const [log, setLog] = useState("");
   const [probed, setProbed] = useState(false);
+  const [deploy, setDeploy] = useState<DeployStatus | null>(null);
+  const deployLog = useRef<HTMLPreElement>(null);
+
+  // An install outlives this page: pick it up again when the page remounts.
+  useEffect(() => {
+    void deployStatus().then(setDeploy);
+  }, []);
+
+  useEffect(() => {
+    if (!deploy?.running) return;
+    const timer = window.setInterval(async () => {
+      const next = await deployStatus();
+      setDeploy(next);
+      if (next && !next.running) {
+        setStatus(
+          next.succeeded
+            ? {
+                tone: "good",
+                message: `Worker installed at revision ${next.release.slice(0, 8)} and its credential was saved to Windows Credential Manager. Connect to start.`,
+              }
+            : { tone: "bad", message: next.message ?? "The installation did not finish." },
+        );
+      }
+    }, 2000);
+    return () => window.clearInterval(timer);
+  }, [deploy?.running]);
+
+  useEffect(() => {
+    if (deployLog.current) deployLog.current.scrollTop = deployLog.current.scrollHeight;
+  }, [deploy?.log]);
+
+  const install = async (reattach: boolean) => {
+    setBusy("deploy");
+    try {
+      await (reattach ? deployReattach(server) : deployStart(server));
+      setDeploy(await deployStatus());
+      setStatus({
+        tone: "neutral",
+        message: reattach
+          ? "Following the installation that is running on the server."
+          : "Installing. The first run downloads and builds several gigabytes; this can take 30 minutes. The installer keeps running on the server even if this connection drops.",
+      });
+    } catch (error) {
+      setStatus({ tone: "bad", message: String(error) });
+    } finally {
+      setBusy(null);
+    }
+  };
 
   const update = (key: keyof ServerInput, value: string) => {
     setServer({ ...server, [key]: key === "port" ? Number(value) : value });
   };
 
-  const run = async (action: "probe" | "deploy" | "connect") => {
+  const run = async (action: "probe" | "connect") => {
     setBusy(action);
     setLog("");
     setStatus({
@@ -34,9 +82,7 @@ export function ServerPage({ server, setServer, online, system, onConnected, onD
       message:
         action === "probe"
           ? "Inspecting the server…"
-          : action === "deploy"
-            ? "Installing the worker. First run downloads several gigabytes of models."
-            : "Opening an encrypted tunnel to the worker…",
+          : "Opening an encrypted tunnel to the worker…",
     });
     try {
       if (action === "probe") {
@@ -44,13 +90,6 @@ export function ServerPage({ server, setServer, online, system, onConnected, onD
         setLog(result.log);
         setProbed(true);
         setStatus({ tone: "good", message: "Server prerequisites look good." });
-      } else if (action === "deploy") {
-        const result = await deployServer(server);
-        setLog(result.log);
-        setStatus({
-          tone: "good",
-          message: `Worker installed at revision ${result.release?.slice(0, 8) ?? "unknown"} and its credential was saved to Windows Credential Manager.`,
-        });
       } else {
         const info = await connectWorker(server);
         onConnected(server);
@@ -76,6 +115,17 @@ export function ServerPage({ server, setServer, online, system, onConnected, onD
       setStatus({ tone: "bad", message: String(error) });
     } finally {
       setBusy(null);
+    }
+  };
+
+  // Rented machines recycle addresses, so a saved host key can belong to a
+  // previous machine and make ssh refuse the new one.
+  const forget = async () => {
+    try {
+      await forgetHostKey(server.host, server.port);
+      setStatus({ tone: "neutral", message: `Forgot the saved host key for ${server.host}:${server.port}. The next connection trusts the machine there now.` });
+    } catch (error) {
+      setStatus({ tone: "bad", message: String(error) });
     }
   };
 
@@ -121,6 +171,9 @@ export function ServerPage({ server, setServer, online, system, onConnected, onD
           <button className="secondary" disabled={busy !== null} onClick={() => run("probe")}>
             {busy === "probe" ? "Testing…" : "Test server"}
           </button>
+          <button className="secondary" disabled={busy !== null || !server.host} onClick={forget} title="Use after renting a new machine at an address this app has seen before">
+            Forget host key
+          </button>
           {online ? (
             <button className="secondary" disabled={busy !== null} onClick={disconnect}>
               Disconnect
@@ -146,10 +199,25 @@ export function ServerPage({ server, setServer, online, system, onConnected, onD
           <input value={server.repository} onChange={(event) => update("repository", event.target.value)} placeholder="https://github.com/owner/repository" spellCheck={false} />
         </label>
         <div className="actions">
-          <button className="primary" disabled={busy !== null || !probed} onClick={() => run("deploy")} title={probed ? undefined : "Test the server first"}>
-            {busy === "deploy" ? "Installing…" : "Install on GPU"}
+          <button
+            className="primary"
+            disabled={busy !== null || !probed || Boolean(deploy?.running)}
+            onClick={() => install(false)}
+            title={probed ? undefined : "Test the server first"}
+          >
+            {deploy?.running ? "Installing…" : "Install on GPU"}
           </button>
+          {!deploy?.running && (
+            <button className="secondary" disabled={busy !== null || !server.host} onClick={() => install(true)} title="Follow an installation already running on this server">
+              Reattach
+            </button>
+          )}
         </div>
+        {deploy && (
+          <pre className="log" ref={deployLog} style={{ maxHeight: 320, overflow: "auto", whiteSpace: "pre-wrap" }}>
+            {deploy.log || "Starting…"}
+          </pre>
+        )}
       </section>
 
       <div className={`result ${status.tone}`}>

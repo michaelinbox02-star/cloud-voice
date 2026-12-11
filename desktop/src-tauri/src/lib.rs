@@ -4,30 +4,48 @@
 //! reaches the worker API through an SSH tunnel so the management port is
 //! never exposed publicly and the worker credential never enters the webview.
 
-mod worker;
+mod local;
+mod vast;
 mod virtualmic;
+mod worker;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tauri::Manager;
 use worker::{Connection, Tunnel};
 
 /// Worker revision the installer checks out. Bump after every worker change.
-const WORKER_RELEASE: &str = "4edfcc0e78e6319da30b919fa77f8cbc734f7da7";
+pub(crate) const WORKER_RELEASE: &str = "4edfcc0e78e6319da30b919fa77f8cbc734f7da7";
 
 const KEYRING_SERVICE: &str = "cloud-voice-studio";
 
+/// Where the connected worker lives, remembered so a dead tunnel can be reopened.
+#[derive(Clone)]
+pub(crate) enum Target {
+    Ssh(ServerInput),
+    /// A worker installed in WSL2 on this machine; reached on loopback.
+    Local,
+}
+
 #[derive(Default)]
-struct AppState {
+pub(crate) struct AppState {
     /// Set once at startup so a dead tunnel can be reopened without an app handle.
     data_dir: Mutex<Option<PathBuf>>,
     /// Remembered from the last successful connect, which is what auto-reconnect needs.
-    last_input: Mutex<Option<ServerInput>>,
-    connection: Mutex<Option<Connection>>,
+    last_target: Mutex<Option<Target>>,
+    /// Shared so a long upload does not hold the lock: every other command
+    /// clones the `Arc` and runs concurrently instead of queueing behind it.
+    connection: Mutex<Option<Arc<Connection>>>,
+    /// The running local (WSL2) installer, if any.
+    local_install: Mutex<Option<local::InstallProcess>>,
+    /// Keeps WSL running while the app is connected to the local worker.
+    local_keepalive: Mutex<Option<local::KeepAlive>>,
+    /// The SSH installation being followed, if any.
+    deploy: Mutex<Option<DeployProcess>>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -63,7 +81,7 @@ fn valid_username(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
 }
 
-fn valid_repository(value: &str) -> bool {
+pub(crate) fn valid_repository(value: &str) -> bool {
     let Some(path) = value.strip_prefix("https://github.com/") else {
         return false;
     };
@@ -93,16 +111,16 @@ fn validate(input: &ServerInput) -> Result<(), String> {
 
 /// Hide the console window for helper processes on Windows.
 #[cfg(windows)]
-fn harden_command(command: &mut Command) {
+pub(crate) fn harden_command(command: &mut Command) {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     command.creation_flags(CREATE_NO_WINDOW);
 }
 
 #[cfg(not(windows))]
-fn harden_command(_: &mut Command) {}
+pub(crate) fn harden_command(_: &mut Command) {}
 
-fn app_data_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+pub(crate) fn app_data_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     let data_dir = app.path().app_data_dir().map_err(|error| error.to_string())?;
     fs::create_dir_all(&data_dir).map_err(|error| error.to_string())?;
     Ok(data_dir)
@@ -142,15 +160,22 @@ fn ssh_run(app: &tauri::AppHandle, input: &ServerInput, remote_command: &str) ->
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
-fn store_token(host: &str, token: &str) -> Result<(), String> {
-    keyring::Entry::new(KEYRING_SERVICE, host)
+/// Credential-store account for one worker. Rented GPUs share a public IP
+/// between many machines and tell them apart by port, so the host alone would
+/// hand one rental's credential to the next.
+pub(crate) fn token_account(input: &ServerInput) -> String {
+    format!("{}@{}:{}", input.username, input.host, input.port)
+}
+
+pub(crate) fn store_token(account: &str, token: &str) -> Result<(), String> {
+    keyring::Entry::new(KEYRING_SERVICE, account)
         .map_err(|error| format!("Could not open the OS credential store: {error}"))?
         .set_password(token)
         .map_err(|error| format!("Could not save the worker credential: {error}"))
 }
 
-fn load_token(host: &str) -> Result<String, String> {
-    keyring::Entry::new(KEYRING_SERVICE, host)
+pub(crate) fn load_token(account: &str) -> Result<String, String> {
+    keyring::Entry::new(KEYRING_SERVICE, account)
         .map_err(|error| format!("Could not open the OS credential store: {error}"))?
         .get_password()
         .map_err(|_| "No worker credential is stored for this host. Install the worker first.".to_string())
@@ -164,58 +189,180 @@ printf 'Docker: '; docker --version; \
 printf 'NVIDIA container toolkit: '; nvidia-container-cli --version | head -1; \
 sudo -n true; printf 'Sudo: available\\n'; df -h / | tail -1";
     Ok(ServerResult {
-        log: ssh_run(&app, &input, command)?,
+        log: ssh_run(&app, &input, command).map_err(explain_ssh_error)?,
         release: None,
     })
 }
 
+/// Follows the server-side install log until the installer writes its exit
+/// code, then exits with it. Safe to run again after a dropped connection.
+const FOLLOW_INSTALL: &str = "log=\"$HOME/cloud-voice-install.log\"; done_file=\"$HOME/cloud-voice-install.exit\"; pid_file=\"$HOME/cloud-voice-install.pid\"; \
+if [ ! -f \"$log\" ]; then echo 'No installation has been started on this server.' >&2; exit 3; fi; \
+tail -n +1 -F \"$log\" 2>/dev/null & follower=$!; \
+while [ ! -f \"$done_file\" ]; do \
+if ! kill -0 \"$(cat \"$pid_file\" 2>/dev/null || echo none)\" 2>/dev/null; then sleep 2; [ -f \"$done_file\" ] && break; \
+kill $follower 2>/dev/null; echo 'The installer stopped without a result (was the server restarted?). Install again.' >&2; exit 4; fi; \
+sleep 2; done; sleep 1; kill $follower 2>/dev/null; exit \"$(cat \"$done_file\")\"";
+
+/// A running install, followed over ssh. The installer itself runs under
+/// nohup on the server, so losing this process does not stop the build.
+pub(crate) struct DeployProcess {
+    child: std::process::Child,
+    log_path: PathBuf,
+    input: ServerInput,
+    finished: Option<Result<(), String>>,
+}
+
+fn spawn_follow(app: &tauri::AppHandle, input: &ServerInput, remote: &str, append: bool) -> Result<(std::process::Child, PathBuf), String> {
+    let data_dir = app_data_dir(app)?;
+    let log_path = data_dir.join("deploy.log");
+    let log = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .append(append)
+        .truncate(!append)
+        .open(&log_path)
+        .map_err(|error| error.to_string())?;
+    let errors = log.try_clone().map_err(|error| error.to_string())?;
+    let mut command = ssh_command_for(input, &data_dir)?;
+    command
+        .arg("-o")
+        .arg("ServerAliveInterval=20")
+        .arg(format!("{}@{}", input.username, input.host))
+        .arg(remote)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(log))
+        .stderr(std::process::Stdio::from(errors));
+    harden_command(&mut command);
+    let child = command.spawn().map_err(|error| format!("Could not start SSH: {error}"))?;
+    Ok((child, log_path))
+}
+
+/// Server-side install: check out the pinned revision, start the installer
+/// under nohup (once), then follow its log.
+fn deploy_script(repository: &str, release: &str) -> String {
+    format!(
+        "set -eu; if [ ! -d \"$HOME/cloud-voice/.git\" ]; then git clone --quiet '{repository}' \"$HOME/cloud-voice\"; fi; \
+cd \"$HOME/cloud-voice\"; git fetch --quiet origin; git checkout --detach {release} >/dev/null 2>&1; \
+if [ ! -f \"$HOME/cloud-voice-install.exit\" ] && kill -0 \"$(cat \"$HOME/cloud-voice-install.pid\" 2>/dev/null || echo none)\" 2>/dev/null; then echo 'An installation is already running on this server; following it.'; else \
+rm -f \"$HOME/cloud-voice-install.exit\"; echo \"Worker revision $(git rev-parse --short HEAD)\" > \"$HOME/cloud-voice-install.log\"; \
+nohup bash -c 'echo $$ > \"$HOME/cloud-voice-install.pid\"; cd \"$HOME/cloud-voice\" && bash scripts/bootstrap.sh; echo $? > \"$HOME/cloud-voice-install.exit\"' >> \"$HOME/cloud-voice-install.log\" 2>&1 < /dev/null & sleep 1; fi; \
+{FOLLOW_INSTALL}",
+        repository = repository,
+        release = release,
+    )
+}
+
+/// Start the worker installer on the server and follow its log.
 #[tauri::command(async)]
-fn deploy_server(app: tauri::AppHandle, input: ServerInput) -> Result<ServerResult, String> {
+fn deploy_start(app: tauri::AppHandle, state: tauri::State<'_, AppState>, input: ServerInput) -> Result<(), String> {
     validate(&input)?;
-    let command = format!(
-        "set -eu; if [ ! -d \"$HOME/cloud-voice/.git\" ]; then git clone --quiet '{}' \"$HOME/cloud-voice\"; fi; \
-cd \"$HOME/cloud-voice\"; git fetch --quiet origin; git checkout --detach {} >/dev/null 2>&1; git rev-parse HEAD; bash scripts/bootstrap.sh",
-        input.repository, WORKER_RELEASE
-    );
-    let log = ssh_run(&app, &input, &command)?;
-    let token = ssh_run(
-        &app,
-        &input,
-        "sed -n 's/^CLOUD_VOICE_API_TOKEN=//p' \"$HOME/cloud-voice/.env\"",
-    )?;
-    if token.len() != 64 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err("Worker deployed, but its API credential could not be read.".into());
+    let mut guard = state.deploy.lock().unwrap();
+    if let Some(process) = guard.as_mut() {
+        if matches!(process.child.try_wait(), Ok(None)) {
+            return Err("An installation is already running.".into());
+        }
     }
-    store_token(&input.host, &token)?;
-    Ok(ServerResult {
+    let remote = deploy_script(&input.repository, WORKER_RELEASE);
+    let (child, log_path) = spawn_follow(&app, &input, &remote, false)?;
+    *guard = Some(DeployProcess { child, log_path, input, finished: None });
+    Ok(())
+}
+
+/// Follow an installation that is still running on the server, for example
+/// after the app was closed or the network dropped.
+#[tauri::command(async)]
+fn deploy_reattach(app: tauri::AppHandle, state: tauri::State<'_, AppState>, input: ServerInput) -> Result<(), String> {
+    validate(&input)?;
+    let mut guard = state.deploy.lock().unwrap();
+    if let Some(process) = guard.as_mut() {
+        let _ = process.child.kill();
+    }
+    let (child, log_path) = spawn_follow(&app, &input, FOLLOW_INSTALL, false)?;
+    *guard = Some(DeployProcess { child, log_path, input, finished: None });
+    Ok(())
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DeployStatus {
+    running: bool,
+    succeeded: Option<bool>,
+    message: Option<String>,
+    log: String,
+    release: String,
+}
+
+#[tauri::command(async)]
+fn deploy_status(app: tauri::AppHandle, state: tauri::State<'_, AppState>) -> Result<Option<DeployStatus>, String> {
+    let mut guard = state.deploy.lock().unwrap();
+    let Some(process) = guard.as_mut() else {
+        return Ok(None);
+    };
+    let exit = process.child.try_wait().map_err(|error| error.to_string())?;
+    if let (Some(status), None) = (exit, &process.finished) {
+        process.finished = Some(match status.code() {
+            Some(0) => {
+                // Store the worker credential exactly once, when the install succeeds.
+                ssh_run(&app, &process.input, "sed -n 's/^CLOUD_VOICE_API_TOKEN=//p' \"$HOME/cloud-voice/.env\"")
+                    .and_then(|token| {
+                        if token.len() != 64 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                            return Err("Worker deployed, but its API credential could not be read.".to_string());
+                        }
+                        store_token(&token_account(&process.input), &token)
+                    })
+            }
+            Some(255) => Err(
+                "The SSH connection dropped. The installer keeps running on the server; press Reattach to follow it.".into(),
+            ),
+            Some(code) => Err(format!("The installer failed with exit code {code}. Read the log for the cause.")),
+            None => Err("The SSH session was stopped. The installer keeps running on the server; press Reattach.".into()),
+        });
+    }
+    let log = fs::read(&process.log_path)
+        .map(|bytes| {
+            let start = bytes.len().saturating_sub(48 * 1024);
+            String::from_utf8_lossy(&bytes[start..]).into_owned()
+        })
+        .unwrap_or_default();
+    Ok(Some(DeployStatus {
+        running: exit.is_none(),
+        succeeded: process.finished.as_ref().map(Result::is_ok),
+        message: match &process.finished {
+            Some(Err(message)) => Some(explain_ssh_error(message.clone())),
+            _ => None,
+        },
         log,
-        release: Some(WORKER_RELEASE.into()),
-    })
+        release: WORKER_RELEASE.into(),
+    }))
 }
 
 #[tauri::command(async)]
 fn connect_worker(app: tauri::AppHandle, state: tauri::State<'_, AppState>, input: ServerInput) -> Result<Value, String> {
     validate(&input)?;
+    let account = token_account(&input);
     // A worker provisioned outside this app (or before the credential was
     // stored) still has to be reachable: fetch the token over the same SSH key
     // and remember it rather than making the user reinstall.
-    let token = match load_token(&input.host) {
-        Ok(token) => token,
-        Err(_) => {
-            let fetched = ssh_run(
-                &app,
-                &input,
-                "sed -n 's/^CLOUD_VOICE_API_TOKEN=//p' \"$HOME/cloud-voice/.env\"",
-            )?;
-            if fetched.len() != 64 || !fetched.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-                return Err(
-                    "No credential is stored for this host, and the worker has no API token yet. Use Install on GPU first."
-                        .into(),
-                );
-            }
-            store_token(&input.host, &fetched)?;
-            fetched
+    let fetch_token = || -> Result<String, String> {
+        let fetched = ssh_run(
+            &app,
+            &input,
+            "sed -n 's/^CLOUD_VOICE_API_TOKEN=//p' \"$HOME/cloud-voice/.env\"",
+        )
+        .map_err(explain_ssh_error)?;
+        if fetched.len() != 64 || !fetched.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(
+                "No credential is stored for this worker, and it has no API token yet. Use Install on GPU first."
+                    .into(),
+            );
         }
+        store_token(&account, &fetched)?;
+        Ok(fetched)
+    };
+    let token = match load_token(&account) {
+        Ok(token) => token,
+        Err(_) => fetch_token()?,
     };
 
     // Drop any previous tunnel before opening a new one.
@@ -223,16 +370,78 @@ fn connect_worker(app: tauri::AppHandle, state: tauri::State<'_, AppState>, inpu
         connection.shutdown();
     }
 
-    let tunnel = Tunnel::open(&input, &app_data_dir(&app)?)?;
-    let connection = Connection::new(tunnel, token)?;
+    let data_dir = app_data_dir(&app)?;
+    let connection = match Connection::new(Tunnel::open(&input, &data_dir).map_err(explain_ssh_error)?, token) {
+        Ok(connection) => connection,
+        // A reinstall rotates the token, and a rented machine at a reused
+        // address is a different worker: refresh the credential once.
+        Err(error) if error.contains("HTTP 401") => {
+            let token = fetch_token()?;
+            Connection::new(Tunnel::open(&input, &data_dir).map_err(explain_ssh_error)?, token)?
+        }
+        Err(error) => return Err(error),
+    };
     let summary = connection.request("GET", "/v1/system", None, None)?;
-    *state.last_input.lock().unwrap() = Some(input);
-    *state.connection.lock().unwrap() = Some(connection);
+    // Builds before December 2026 stored the credential under the bare host,
+    // which collides between rentals. Remove that entry now it is replaced.
+    if let Ok(legacy) = keyring::Entry::new(KEYRING_SERVICE, &input.host) {
+        let _ = legacy.delete_credential();
+    }
+    *state.last_target.lock().unwrap() = Some(Target::Ssh(input));
+    *state.local_keepalive.lock().unwrap() = None;
+    *state.connection.lock().unwrap() = Some(Arc::new(connection));
     Ok(summary)
+}
+
+/// Rented machines recycle addresses, so the host key saved for an earlier
+/// rental makes ssh refuse the new one. Say so in words the user can act on.
+pub(crate) fn explain_ssh_error(error: String) -> String {
+    if error.contains("REMOTE HOST IDENTIFICATION HAS CHANGED") || error.contains("Host key verification failed") {
+        format!(
+            "This address now belongs to a different machine than the one this app saw before (common with rented GPUs). \
+Use Forget host key on the Server page if you just rented or reinstalled it. {error}"
+        )
+    } else {
+        error
+    }
+}
+
+/// Remove the saved host key for one host and port from the app's own
+/// known_hosts file. The user's ~/.ssh/known_hosts is never touched.
+pub(crate) fn forget_host_key_in(data_dir: &Path, host: &str, port: u16) -> Result<(), String> {
+    if !valid_host(host) || port == 0 {
+        return Err("Enter a valid host and port first.".into());
+    }
+    let known_hosts = data_dir.join("known_hosts");
+    if !known_hosts.is_file() {
+        return Ok(());
+    }
+    let entry = if port == 22 { host.to_string() } else { format!("[{host}]:{port}") };
+    let mut command = Command::new("ssh-keygen");
+    command.arg("-R").arg(&entry).arg("-f").arg(&known_hosts);
+    harden_command(&mut command);
+    let output = command
+        .output()
+        .map_err(|error| format!("Could not start ssh-keygen: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "Could not forget the host key: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+#[tauri::command(async)]
+fn forget_host_key(app: tauri::AppHandle, host: String, port: u16) -> Result<(), String> {
+    forget_host_key_in(&app_data_dir(&app)?, &host, port)
 }
 
 #[tauri::command(async)]
 fn disconnect_worker(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    // Forget the target too, or the next command would silently reconnect.
+    *state.last_target.lock().unwrap() = None;
+    *state.local_keepalive.lock().unwrap() = None;
     if let Some(connection) = state.connection.lock().unwrap().take() {
         connection.shutdown();
     }
@@ -254,23 +463,28 @@ fn ensure_connection(state: &tauri::State<'_, AppState>) -> Result<(), String> {
 
     // Read the inputs without holding the connection lock, so late commands
     // cannot deadlock against connect_worker.
-    let input = state
-        .last_input
+    let target = state
+        .last_target
         .lock()
         .unwrap()
         .clone()
         .ok_or_else(|| "Not connected to a GPU worker. Open Server and connect first.".to_string())?;
-    let data_dir = state
-        .data_dir
-        .lock()
-        .unwrap()
-        .clone()
-        .ok_or_else(|| "The application data directory is unavailable.".to_string())?;
 
-    let token = load_token(&input.host)?;
-    let tunnel = Tunnel::open(&input, &data_dir)?;
-    let connection = Connection::new(tunnel, token)?;
-    *state.connection.lock().unwrap() = Some(connection);
+    let connection = match target {
+        Target::Ssh(input) => {
+            let data_dir = state
+                .data_dir
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or_else(|| "The application data directory is unavailable.".to_string())?;
+            let token = load_token(&token_account(&input))?;
+            let tunnel = Tunnel::open(&input, &data_dir).map_err(explain_ssh_error)?;
+            Connection::new(tunnel, token)?
+        }
+        Target::Local => Connection::direct(load_token(local::TOKEN_ACCOUNT)?)?,
+    };
+    *state.connection.lock().unwrap() = Some(Arc::new(connection));
     Ok(())
 }
 
@@ -279,11 +493,15 @@ fn with_connection<T>(
     action: impl FnOnce(&Connection) -> Result<T, String>,
 ) -> Result<T, String> {
     ensure_connection(state)?;
-    let guard = state.connection.lock().unwrap();
-    let connection = guard
-        .as_ref()
+    // Clone the handle and release the lock before the request runs, so one
+    // slow upload or download never stalls job polling and other commands.
+    let connection = state
+        .connection
+        .lock()
+        .unwrap()
+        .clone()
         .ok_or_else(|| "Not connected to a GPU worker. Open Server and connect first.".to_string())?;
-    action(connection)
+    action(&connection)
 }
 
 #[tauri::command(async)]
@@ -774,7 +992,14 @@ fn stage_preview(app: tauri::AppHandle, source_path: String) -> Result<String, S
     let name = source
         .file_name()
         .ok_or_else(|| "That path has no file name.".to_string())?;
-    let destination = directory.join(name);
+    // Two files called take1.wav in different folders must not overwrite each other.
+    let digest = {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        source.hash(&mut hasher);
+        hasher.finish()
+    };
+    let destination = directory.join(format!("{:08x}-{}", digest as u32, name.to_string_lossy()));
     fs::copy(&source, &destination).map_err(|error| error.to_string())?;
     Ok(destination.to_string_lossy().into_owned())
 }
@@ -792,7 +1017,9 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             probe_server,
-            deploy_server,
+            deploy_start,
+            deploy_reattach,
+            deploy_status,
             connect_worker,
             disconnect_worker,
             worker_system,
@@ -820,7 +1047,67 @@ pub fn run() {
             virtual_microphone_status,
             brand_virtual_microphone,
             restore_virtual_microphone,
+            forget_host_key,
+            vast::vast_link_key,
+            vast::vast_unlink_key,
+            vast::vast_account,
+            vast::vast_search_offers,
+            vast::vast_rent,
+            vast::vast_instances,
+            vast::vast_instance_action,
+            local::local_probe,
+            local::local_install_start,
+            local::local_install_status,
+            local::local_install_cancel,
+            local::local_connect,
         ])
         .run(tauri::generate_context!())
         .expect("Cloud Voice Studio failed to start");
+}
+
+#[cfg(test)]
+mod deploy_tests {
+    use super::*;
+
+    /// Runs the real install and follow scripts in Bash against a fake
+    /// repository whose installer prints, sleeps and exits with a chosen code.
+    fn run(exit_code: u8) -> (i32, String) {
+        let home = std::env::temp_dir().join(format!("cv-deploy-{}-{exit_code}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        let repo = home.join("cloud-voice");
+        fs::create_dir_all(repo.join("scripts")).unwrap();
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::write(
+            repo.join("scripts/bootstrap.sh"),
+            format!("echo building; sleep 3; echo built; exit {exit_code}\n"),
+        )
+        .unwrap();
+        // git is stubbed: the clone exists and fetch/checkout succeed.
+        let script = deploy_script("https://github.com/owner/repo", "abc123");
+        let wrapped = format!("git() {{ case \"$1\" in rev-parse) echo abc123;; *) return 0;; esac; }}; export -f git; {script}");
+        let output = Command::new("bash")
+            .arg("-c")
+            .arg(&wrapped)
+            .env("HOME", &home)
+            .output()
+            .expect("bash should be available");
+        let text = String::from_utf8_lossy(&output.stdout).into_owned() + &String::from_utf8_lossy(&output.stderr);
+        let _ = fs::remove_dir_all(&home);
+        (output.status.code().unwrap_or(-1), text)
+    }
+
+    #[test]
+    #[ignore = "needs bash (Git Bash on Windows)"]
+    fn install_succeeds_and_streams_the_log() {
+        let (code, text) = run(0);
+        assert_eq!(code, 0, "{text}");
+        assert!(text.contains("building") && text.contains("built"), "{text}");
+    }
+
+    #[test]
+    #[ignore = "needs bash (Git Bash on Windows)"]
+    fn installer_failure_is_reported() {
+        let (code, text) = run(7);
+        assert_eq!(code, 7, "{text}");
+    }
 }

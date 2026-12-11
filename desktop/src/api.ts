@@ -99,7 +99,16 @@ export type ConversionDraft = {
 };
 
 export const probeServer = (input: ServerInput) => invoke<ServerResult>("probe_server", { input });
-export const deployServer = (input: ServerInput) => invoke<ServerResult>("deploy_server", { input });
+export type DeployStatus = {
+  running: boolean;
+  succeeded: boolean | null;
+  message: string | null;
+  log: string;
+  release: string;
+};
+export const deployStart = (input: ServerInput) => invoke<void>("deploy_start", { input });
+export const deployReattach = (input: ServerInput) => invoke<void>("deploy_reattach", { input });
+export const deployStatus = () => invoke<DeployStatus | null>("deploy_status");
 export const connectWorker = (input: ServerInput) => invoke<SystemInfo>("connect_worker", { input });
 export const disconnectWorker = () => invoke<void>("disconnect_worker");
 export const workerSystem = () => invoke<SystemInfo>("worker_system");
@@ -231,3 +240,81 @@ export const KOKORO_VOICES = [
   { id: "bf_emma", label: "Emma · UK female" },
   { id: "bm_george", label: "George · UK male" },
 ];
+
+export const forgetHostKey = (host: string, port: number) => invoke<void>("forget_host_key", { host, port });
+
+// ---------- Vast.ai rental ----------
+
+export type VastAccount = { linked: boolean; credit: number | null; balance: number | null };
+
+export type OfferFilters = {
+  gpuName?: string;
+  minGpuRamGb?: number;
+  maxPricePerHour?: number;
+  minReliability?: number;
+  minDownloadMbps?: number;
+  minDiskGb?: number;
+  limit?: number;
+};
+
+export type VastOffer = {
+  id: number;
+  gpuName: string;
+  numGpus: number;
+  gpuRamGb: number;
+  pricePerHour: number;
+  reliability: number | null;
+  downloadMbps: number | null;
+  uploadMbps: number | null;
+  diskGb: number | null;
+  cudaMax: number | null;
+  location: string | null;
+  dlperf: number | null;
+};
+
+export type VastInstance = {
+  id: number;
+  label: string | null;
+  ours: boolean;
+  status: string;
+  statusMessage: string | null;
+  gpuName: string | null;
+  numGpus: number;
+  pricePerHour: number | null;
+  sshHost: string | null;
+  sshPort: number | null;
+  keyPath: string | null;
+};
+
+export const vastLinkKey = (key: string) => invoke<VastAccount>("vast_link_key", { key });
+export const vastUnlinkKey = () => invoke<void>("vast_unlink_key");
+export const vastAccount = () => invoke<VastAccount>("vast_account");
+export const vastSearchOffers = (filters: OfferFilters) => invoke<VastOffer[]>("vast_search_offers", { filters });
+export const vastRent = (offerId: number, diskGb?: number) =>
+  invoke<{ instanceId: number; keyPath: string }>("vast_rent", { offerId, diskGb: diskGb ?? null });
+export const vastInstances = () => invoke<VastInstance[]>("vast_instances");
+export const vastInstanceAction = (instanceId: number, action: "start" | "stop" | "destroy") =>
+  invoke<void>("vast_instance_action", { instanceId, action });
+
+// ---------- Local (WSL2) worker ----------
+
+export type LocalProbe = {
+  windowsGpu: string | null;
+  wslInstalled: boolean;
+  distroInstalled: boolean;
+  systemd: boolean;
+  docker: boolean;
+  dockerDesktop: boolean;
+  gpuInWsl: boolean;
+  workerInstalled: boolean;
+  workerListening: boolean;
+  notes: string[];
+};
+
+export type LocalInstallStatus = { running: boolean; exitCode: number | null; log: string };
+
+export const localProbe = () => invoke<LocalProbe>("local_probe");
+export const localInstallStart = (repository: string) => invoke<void>("local_install_start", { repository });
+export const localInstallStatus = () => invoke<LocalInstallStatus | null>("local_install_status");
+export const localInstallCancel = () => invoke<void>("local_install_cancel");
+export const localConnect = () => invoke<SystemInfo>("local_connect");

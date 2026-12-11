@@ -22,6 +22,11 @@ interface. Every model runs on the rented GPU.
   on the GPU.
 - **Text to speech** — Kokoro reads the script and can pass the result through
   any stored voice, exported as WAV, FLAC or MP3.
+- **Rent GPU (Vast.ai)** — link an API key, search VM-capable offers, rent,
+  start, stop and destroy instances, then install and connect from the Server
+  page. Written against Vast's API documentation; not yet exercised live.
+- **Run locally** — install the same worker in WSL2 on this PC's NVIDIA GPU and
+  connect over loopback without SSH. Built but not yet run on real hardware.
 - **Backup and restore** — the whole voice library, including RVC models, moves
   between workers in one archive.
 - **Provisioning** — `scripts/bootstrap.sh` turns a clean Ubuntu 24.04 server
@@ -63,7 +68,7 @@ microphone. VB-CABLE and Voicemeeter both work, and the app detects either.
 | `worker/api/` | Control plane: voices, jobs, artifacts |
 | `worker/seed/` | Seed-VC inference engine container |
 | `scripts/` | Bootstrap, GPU smoke test, API integration test |
-| `docs/` | Architecture and operational notes |
+| `docs/` | Architecture and operational notes; `docs/UPGRADE-PLAN.md` for the current roadmap |
 
 ## Requirements
 

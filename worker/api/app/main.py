@@ -20,7 +20,7 @@ from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
-from . import config, db, engines, jobs, realtime
+from . import archives, config, db, engines, jobs, realtime
 from .security import require_token
 
 ENGINES = {"seed-vc", "rvc"}
@@ -74,6 +74,16 @@ def disk_info() -> dict[str, int]:
         "used_gib": round(usage.used / 1024**3, 1),
         "free_gib": round(usage.free / 1024**3, 1),
     }
+
+
+def require_free_disk(minimum_gib: float) -> None:
+    """Fail at submission with a clear reason rather than deep inside a job."""
+    free = shutil.disk_usage(config.DATA_ROOT).free
+    if free < minimum_gib * 1024**3:
+        raise HTTPException(
+            status_code=507,
+            detail=f"The worker has {free / 1024**3:.1f} GiB free; this needs at least {minimum_gib:g} GiB. Delete old jobs or voices, or use a larger disk.",
+        )
 
 
 def save_upload(
@@ -295,6 +305,7 @@ def create_conversion(
     voice = db.get_voice(voice_id)
     if voice is None:
         raise HTTPException(status_code=404, detail="Voice not found.")
+    require_free_disk(2)
     # The stored voice is authoritative. Older desktop builds can submit their
     # default engine even after a user selects an RVC voice.
     try:
@@ -508,6 +519,7 @@ def create_training(
     experiment = "".join(ch for ch in name if ch.isalnum() or ch in "-_")[:48]
     if not experiment:
         raise HTTPException(status_code=400, detail="Training name must contain letters or digits.")
+    require_free_disk(10)
 
     job = db.create_job(
         kind="train",
@@ -529,12 +541,12 @@ def create_training(
     target = config.DATASETS_DIR / job["id"] / "dataset"
     try:
         with zipfile.ZipFile(archive) as bundle:
-            for member in bundle.namelist():
-                resolved = (target / member).resolve()
-                if not resolved.is_relative_to(target.resolve()):
-                    raise HTTPException(status_code=400, detail="Archive contains an unsafe path.")
+            archives.check_zip(bundle, target)
             bundle.extractall(target)
         archive.unlink(missing_ok=True)
+    except ValueError as error:
+        archive.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail=str(error)) from error
     except zipfile.BadZipFile as error:
         raise HTTPException(status_code=400, detail=f"Dataset archive is not a valid zip: {error}") from error
     jobs.submit(job["id"])
@@ -578,31 +590,27 @@ def _restore_backup(archive: UploadFile) -> dict:
 
     try:
         with tarfile.open(staged, "r:gz") as bundle:
-            for member in bundle.getmembers():
-                resolved = (stage_dir / member.name).resolve()
-                if not resolved.is_relative_to(stage_dir.resolve()):
-                    raise HTTPException(status_code=400, detail="Backup contains an unsafe path.")
-            bundle.extractall(stage_dir)
+            archives.extract_tar(bundle, stage_dir)
+    except ValueError as error:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        raise HTTPException(status_code=400, detail=str(error)) from error
     except tarfile.TarError as error:
         raise HTTPException(status_code=400, detail=f"Backup archive could not be read: {error}") from error
     finally:
         staged.unlink(missing_ok=True)
 
-    restored_voices = 0
-    source_db = stage_dir / "cloud-voice.sqlite3"
-    if source_db.is_file():
-        shutil.copyfile(source_db, config.DATABASE_PATH)
-
+    # Merge rather than replace: voices and jobs created since the backup stay.
     source_voices = stage_dir / "voices"
     if source_voices.is_dir():
         for voice_dir in source_voices.iterdir():
-            if not voice_dir.is_dir():
-                continue
             destination = config.VOICES_DIR / voice_dir.name
-            if destination.exists():
-                shutil.rmtree(destination, ignore_errors=True)
-            shutil.copytree(voice_dir, destination)
-            restored_voices += 1
+            if voice_dir.is_dir() and not destination.exists():
+                shutil.copytree(voice_dir, destination)
+    restored_voices = 0
+    source_db = stage_dir / "cloud-voice.sqlite3"
+    if source_db.is_file():
+        with db._lock:
+            restored_voices = len(archives.merge_database(source_db, db.connection()))
 
     shutil.rmtree(stage_dir, ignore_errors=True)
     return {"restored_voices": restored_voices, "voices": len(db.list_voices())}

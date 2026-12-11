@@ -77,3 +77,23 @@ the tests that separate them are in
   `974B7C33A3A0E328CBCDF1E591DDD8669D5C858AAAE70DF5E71141D41A30BE8F`.
 - `npm run build`, `npm run app:portable`, and all 10 Python tests passed.
 - Desktop-only update; no worker restart or deployment is required.
+
+## 2026-12-11 — rental, local worker and connection fixes
+
+- Added the Rent GPU page for Vast.ai VM instances and the Run locally page for
+  WSL2. See `docs/UPGRADE-PLAN.md`.
+- The connection is now shared, so a long upload no longer blocks other
+  requests. Credentials are keyed by `user@host:port`, a 401 at connect refetches
+  the token, Forget host key was added, and Disconnect now stays disconnected.
+- The SSH install runs under `nohup` with a live log and Reattach.
+- Worker (not yet deployed): restore merges instead of overwriting, archive
+  extraction refuses links and caps datasets, and jobs check free disk first.
+  These reach a server only after they are committed and `WORKER_RELEASE` is
+  bumped to that commit.
+- Portable executable: `desktop/src-tauri/target/release/cloud-voice-studio.exe`,
+  11,813,888 bytes, SHA-256
+  `EC63032CCB4842F0A78B818313E24B59816B517722864C6984F948DE0816C2A8`.
+  It still pins worker `4edfcc0`.
+- Tests: 14 Rust tests, including the Bash install-script tests, plus a Rust
+  end-to-end test against the real API; 18 Python tests; `npm run build`.
+- No GPU conversion was run: the RTX 3090 host refused connections.
