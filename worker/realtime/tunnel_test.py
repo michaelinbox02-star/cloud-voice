@@ -55,8 +55,23 @@ def load_source() -> np.ndarray:
     return audio.astype(np.float32)
 
 
+def warm(ticket: dict) -> None:
+    """What the desktop does before streaming: load the model up front."""
+    base = STREAM.replace("ws://", "http://").rsplit("/v1/stream", 1)[0]
+    request = urllib.request.Request(
+        f"{base}/v1/warmup",
+        data=json.dumps({"session_id": ticket["session_id"], "token": ticket["token"]}).encode(),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=900) as response:
+        print("warmup:", response.read().decode()[:200])
+
+
 async def run() -> int:
     ticket = mint_session()
+    if os.environ.get("CLOUD_VOICE_SKIP_WARMUP") != "1":
+        warm(ticket)
     speech = load_source()
     silence = np.zeros(int(RATE * SILENCE_SECONDS), dtype=np.float32)
     payload = np.concatenate((speech, silence))

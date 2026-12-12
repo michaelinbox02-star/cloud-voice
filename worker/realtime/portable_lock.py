@@ -3,7 +3,8 @@
 The control plane and the realtime engine share one GPU and coordinate through
 `gpu.lock` in the data directory. Containers and Linux hosts use flock; a native
 Windows worker has no fcntl, so it locks the first byte with msvcrt instead.
-Keep this file identical to worker/realtime/filelock.py.
+Keep this file identical to worker/realtime/portable_lock.py. (Not named
+filelock.py: that would shadow the filelock package huggingface_hub imports.)
 """
 
 from __future__ import annotations

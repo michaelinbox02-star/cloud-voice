@@ -29,7 +29,7 @@ from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
 
 from engine import StreamingConverter, resample
-from filelock import lock_exclusive, try_lock_exclusive, unlock
+from portable_lock import lock_exclusive, try_lock_exclusive, unlock
 
 ENGINE_HOME = Path(os.environ.get("CLOUD_VOICE_ENGINE_HOME", "/opt/seed-vc-realtime")).resolve()
 os.chdir(ENGINE_HOME)
@@ -462,6 +462,34 @@ def health() -> dict:
         "state": active.state if active else "idle",
         "capabilities": ["realtime-seed-vc"],
     }
+
+
+class WarmupRequest(BaseModel):
+    session_id: str
+    token: str
+
+
+@app.post("/v1/warmup")
+async def warmup(request: WarmupRequest) -> dict:
+    """Load the model and voice for a session before any audio flows.
+
+    The tunnelled transport loads them when the socket opens; microphone audio
+    sent meanwhile queues up and stays as extra delay for the whole session.
+    The desktop calls this first, so the stream starts on a warm model.
+    """
+    ticket = read_ticket(request.session_id, request.token)
+    if active is not None:
+        # Never take the GPU from a live session; it is warm already.
+        return {"status": "busy", "runtime": runtime.status()}
+    lease = GpuLease()
+    if not lease.acquire():
+        raise HTTPException(status_code=409, detail="GPU is busy with another job")
+    began = time.perf_counter()
+    try:
+        await ensure_runtime(ticket)
+    finally:
+        lease.close()
+    return {"status": "ready", "seconds": round(time.perf_counter() - began, 2), "runtime": runtime.status()}
 
 
 @app.post("/v1/offer")

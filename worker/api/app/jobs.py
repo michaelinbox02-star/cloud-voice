@@ -11,7 +11,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
 from . import config, db, engines
-from .filelock import lock_exclusive, unlock
+from .portable_lock import lock_exclusive, unlock
 
 _executors = {
     "gpu": ThreadPoolExecutor(max_workers=1, thread_name_prefix="cloud-voice-gpu"),

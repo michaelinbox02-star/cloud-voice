@@ -43,9 +43,12 @@ if [[ ! -x "${uv}" ]] || [[ "$("${uv}" --version 2>/dev/null | awk '{print $2}')
   rm -rf "${tmp}"
 fi
 
+# Base images may preset uv's variables; keep everything inside the root.
+for name in $(env | sed -n 's/^\(UV_[A-Z0-9_]*\)=.*/\1/p'); do unset "${name}"; done
 export UV_CACHE_DIR="${root}/cache/uv"
 export UV_PYTHON_INSTALL_DIR="${root}/python"
 export UV_PYTHON_PREFERENCE="only-managed"
 export UV_NO_PROGRESS=1
+export UV_PYTHON_INSTALL_BIN=0
 exec "${uv}" run --no-project --python 3.12 "${repo_dir}/worker/native/install.py" \
   --root "${root}" --uv "${uv}" ${passthrough[@]+"${passthrough[@]}"}

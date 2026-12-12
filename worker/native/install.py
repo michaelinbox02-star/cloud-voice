@@ -237,6 +237,12 @@ def install_extra_sources(root: Path, engine: str, target: Path) -> None:
         marker.write_text(revision)
 
 
+SERVICE_MANIFEST = ".cloud-voice-service-files"
+# Shipped before the manifest existed and since renamed: filelock.py shadowed
+# the filelock package and crashed the realtime engine.
+RETIRED_SERVICE_FILES = {"realtime": {"filelock.py"}}
+
+
 def copy_service_files(engine: str, target: Path) -> None:
     """Copy this repository's service code over the upstream tree."""
     if engine == "api":
@@ -246,17 +252,30 @@ def copy_service_files(engine: str, target: Path) -> None:
         shutil.copytree(WORKER_DIR / "api" / "app", destination, ignore=shutil.ignore_patterns("__pycache__"))
         return
     source = WORKER_DIR / engine
+    copied = []
     for path in source.glob("*.py"):
         if path.name in ("patch_upstream.py",) or path.name.endswith("_test.py"):
             continue
         shutil.copy2(path, target / path.name)
+        copied.append(path.name)
+    # Service files share the folder with upstream code, so the folder cannot
+    # be replaced wholesale. Remove files an earlier version copied that this
+    # one no longer ships; a stale module can shadow a real package.
+    manifest = target / SERVICE_MANIFEST
+    previous = set(manifest.read_text(encoding="utf-8").split()) if manifest.is_file() else set()
+    for name in (previous | RETIRED_SERVICE_FILES.get(engine, set())) - set(copied):
+        (target / name).unlink(missing_ok=True)
+    manifest.write_text("\n".join(sorted(copied)) + "\n", encoding="utf-8")
 
 
 # --------------------------------------------------------------------- packages
 
 
 def uv_env(root: Path) -> dict:
-    env = dict(os.environ)
+    # Images such as Vast's base image preset uv's variables (UV_NO_CACHE,
+    # UV_PYTHON_BIN_DIR, ...). Drop them all so every file uv writes stays
+    # inside the install folder and the download cache works.
+    env = {name: value for name, value in os.environ.items() if not name.startswith("UV_")}
     env.update(
         {
             "UV_CACHE_DIR": str(root / "cache" / "uv"),
@@ -264,6 +283,8 @@ def uv_env(root: Path) -> dict:
             "UV_PYTHON_PREFERENCE": "only-managed",
             "UV_HTTP_TIMEOUT": "300",
             "UV_NO_PROGRESS": "1",
+            # No interpreter links in ~/.local/bin or elsewhere on PATH.
+            "UV_PYTHON_INSTALL_BIN": "0",
         }
     )
     return env

@@ -20,7 +20,7 @@ def load(name: str, path: Path):
 
 
 install = load("native_install", ROOT / "worker" / "native" / "install.py")
-filelock = load("worker_filelock", ROOT / "worker" / "api" / "app" / "filelock.py")
+filelock = load("worker_filelock", ROOT / "worker" / "api" / "app" / "portable_lock.py")
 
 
 class TorchChoice(unittest.TestCase):
@@ -72,7 +72,7 @@ class Locks(unittest.TestCase):
                 self.assertTrue(filelock.try_lock_exclusive(first))
                 probe = (
                     "import importlib.util,sys;"
-                    f"s=importlib.util.spec_from_file_location('f',r'{ROOT / 'worker' / 'api' / 'app' / 'filelock.py'}');"
+                    f"s=importlib.util.spec_from_file_location('f',r'{ROOT / 'worker' / 'api' / 'app' / 'portable_lock.py'}');"
                     "m=importlib.util.module_from_spec(s);s.loader.exec_module(m);"
                     f"h=open(r'{path}','r+b');print(m.try_lock_exclusive(h))"
                 )
@@ -84,10 +84,49 @@ class Locks(unittest.TestCase):
 
     def test_realtime_copy_matches(self) -> None:
         self.assertEqual(
-            (ROOT / "worker" / "api" / "app" / "filelock.py").read_bytes(),
-            (ROOT / "worker" / "realtime" / "filelock.py").read_bytes(),
+            (ROOT / "worker" / "api" / "app" / "portable_lock.py").read_bytes(),
+            (ROOT / "worker" / "realtime" / "portable_lock.py").read_bytes(),
         )
 
+
+    def test_no_engine_module_shadows_a_dependency(self) -> None:
+        # Engine folders are on sys.path, so a file named like a package in
+        # that engine's requirements replaces it (filelock.py once broke
+        # huggingface_hub in the realtime engine).
+        import re
+        # Direct requirements list few transitive packages; the OpenVoice lock
+        # lists everything, and these are pulled in by torch and Hugging Face.
+        packages = {
+            "filelock", "requests", "packaging", "tqdm", "yaml", "typing_extensions", "numpy",
+            "scipy", "regex", "safetensors", "tokenizers", "jinja2", "sympy", "networkx", "fsspec",
+            "urllib3", "certifi", "idna", "attrs", "six", "click", "platformdirs", "torch",
+            "torchaudio", "transformers", "huggingface_hub", "soundfile", "librosa", "av", "aiortc",
+        }
+        for requirements in (ROOT / "worker").glob("*/requirements*.txt"):
+            packages |= {
+                re.split(r"[=<>\[; ]", line.strip(), maxsplit=1)[0].lower().replace("-", "_")
+                for line in requirements.read_text(encoding="utf-8").splitlines()
+                if line.strip() and not line.lstrip().startswith(("#", "-"))
+            }
+        for folder in ("realtime", "seed", "rvc", "tts", "openvoice", "api", "api/app"):
+            directory = ROOT / "worker" / folder
+            for module in directory.glob("*.py"):
+                self.assertNotIn(module.stem.lower(), packages, f"{module} shadows the {module.stem} package")
+
+
+    def test_update_removes_retired_service_files(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder)
+            (target / "filelock.py").write_text("stale")  # from an old install
+            (target / "upstream_module.py").write_text("upstream")
+            (target / "gone.py").write_text("old service file")
+            (target / install.SERVICE_MANIFEST).write_text("gone.py\nservice.py\n")
+            install.copy_service_files("realtime", target)
+            self.assertFalse((target / "filelock.py").exists())
+            self.assertFalse((target / "gone.py").exists())
+            self.assertTrue((target / "upstream_module.py").exists())
+            self.assertTrue((target / "portable_lock.py").exists())
+            self.assertIn("service.py", (target / install.SERVICE_MANIFEST).read_text().split())
 
 if __name__ == "__main__":
     unittest.main()

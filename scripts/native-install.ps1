@@ -36,10 +36,13 @@ if ($current -ne $UvVersion) {
     Remove-Item -Recurse -Force $tmp
 }
 
+# Drop any preset uv variables so everything stays inside the root.
+Get-ChildItem Env: | Where-Object { $_.Name -like "UV_*" } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
 $env:UV_CACHE_DIR = Join-Path $Root "cache\uv"
 $env:UV_PYTHON_INSTALL_DIR = Join-Path $Root "python"
 $env:UV_PYTHON_PREFERENCE = "only-managed"
 $env:UV_NO_PROGRESS = "1"
+$env:UV_PYTHON_INSTALL_BIN = "0"
 $env:PYTHONUTF8 = "1"
 $arguments = @("run", "--no-project", "--python", "3.12", (Join-Path $RepoDir "worker\native\install.py"),
     "--root", $Root, "--uv", $Uv, "--cuda", $Cuda)
