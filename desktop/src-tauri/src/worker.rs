@@ -118,6 +118,21 @@ impl Tunnel {
         let mut child = self.child.lock().unwrap_or_else(|error| error.into_inner());
         let _ = child.kill();
         let _ = child.wait();
+        // One log per tunnel; once the tunnel is gone the log has no reader.
+        let _ = std::fs::remove_file(&self.log_path);
+    }
+}
+
+/// Remove tunnel logs left behind by earlier versions (one per connection,
+/// never deleted) and by crashes. Called once at startup, before any tunnel.
+pub fn remove_stale_logs(data_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(data_dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("tunnel-") && name.ends_with(".log") {
+            let _ = std::fs::remove_file(entry.path());
+        }
     }
 }
 

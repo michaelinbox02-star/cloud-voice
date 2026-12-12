@@ -132,6 +132,26 @@ function minutes(ms: number) {
   return `${Math.max(1, Math.round(ms / 60000))} min`;
 }
 
+/** Vast's relay and fresh hosts refuse connections for a minute or two
+ * while the machine starts; say so instead of echoing a raw SSH error. */
+function describeSshWait(message: string) {
+  const first = message.split("\n")[0];
+  if (/banner exchange|UNKNOWN port|Connection refused|Connection reset|timed out|No route/i.test(first)) {
+    return "not accepting connections yet (normal while the machine starts); retrying";
+  }
+  return first;
+}
+
+/** Lines every SSH login prints on Vast; they are not part of the install. */
+const BANNER = /^(Welcome to vast\.ai|Have fun!|.*double check your ssh key)/;
+
+function cleanInstallLog(log: string) {
+  return log
+    .split("\n")
+    .filter((line) => !BANNER.test(line.trim()))
+    .join("\n");
+}
+
 /** Ways in, best first: the direct port, then Vast's relay. */
 function endpointsOf(instance: VastInstance): SshEndpoint[] {
   return instance.endpoints.length
@@ -188,7 +208,7 @@ async function waitForSsh(instanceId: number, instance: VastInstance, base: Omit
         return input;
       } catch (error) {
         const message = String(error);
-        note(`SSH ${endpoint.kind} ${endpoint.host}:${endpoint.port}: ${message.split("\n")[0]}`);
+        note(`SSH ${endpoint.kind} ${endpoint.host}:${endpoint.port}: ${describeSshWait(message)}`);
         if (message.includes("Permission denied") && !attachedAgain) {
           attachedAgain = true;
           note("The machine refused the app key; attaching it to the instance again.");
@@ -220,9 +240,10 @@ async function install(input: ServerInput, mode: RentalMode) {
     if (!status) continue;
     if (status.log.length !== lastLength) {
       lastLength = status.log.length;
-      const lastLine = status.log.trim().split("\n").filter(Boolean).pop() ?? "";
+      const log = cleanInstallLog(status.log);
+      const lastLine = log.trim().split("\n").filter(Boolean).pop() ?? "";
       setStep("install", "active", lastLine.slice(0, 120));
-      emit({ installLog: status.log.slice(-40000) });
+      emit({ installLog: log.slice(-40000) });
     }
     if (status.running) continue;
     if (status.succeeded) return;

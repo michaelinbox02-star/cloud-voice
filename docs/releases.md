@@ -121,3 +121,39 @@ Worker revision `8690060b1c1a0659ff878cbf307c7a6d6f7bec15` (not yet pushed to Gi
 
 Verified: all Rust tests (22, live ones included) and Python tests (33); native API
 and OpenVoice installs on this PC (CPU); the exe carries the new pin.
+
+## 2026-12-12 — first live GPU run (RTX 3090 Ti, Vast) and its fixes
+
+Worker revision `dc9a916d4d2f4b86e4ac462de2a0ce341be3d8a7` (not yet pushed to GitHub).
+
+| Field | Value |
+| --- | --- |
+| Path | `desktop/src-tauri/target/release/cloud-voice-studio.exe` |
+| Size | 12,884,992 bytes |
+| SHA-256 | `4D02B58427442ACADE49B52E58E00843252ED552A20E933F91FB5C5E795B9419` |
+| Installer pin | `WORKER_RELEASE = dc9a916d4d2f4b86e4ac462de2a0ce341be3d8a7` |
+
+Live run on instance 65400284 (RTX 3090 Ti, driver 595.91, container, native
+runtime), worker uploaded over SSH because the commits were not on GitHub yet.
+Total cost $0.20 for about 35 minutes; destroyed afterwards.
+
+- Install from a clean machine: about 7 min; re-run as an update: 35 s.
+- Seed-VC conversion 4 s warm (16 s first); OpenVoice conversion 1 s. Both moved a
+  89 Hz source to about 174 Hz, matching the 176 Hz reference.
+- TTS: Kokoro EN 4 s; OpenVoice EN, ES, FR (first use of each downloads its model).
+- Realtime tunnel test: low-latency and balanced, 10 s and 65 s streams, speech kept
+  and silence returned silent. Backup download works.
+
+Fixed:
+- `filelock.py` shadowed the filelock package and crashed realtime on Linux; renamed
+  to `portable_lock.py`, updates delete retired service files, and a test forbids
+  engine modules named after dependencies.
+- First live session loaded the model mid-stream, so queued microphone audio became
+  permanent delay. Realtime `/v1/warmup` runs before the tunnelled stream opens.
+- Unpublished worker revision: the installer now says to push instead of exiting
+  128 silently, and install failures quote the log line that explains them.
+- Tunnel logs were never deleted (9,452 files); they are removed with the tunnel and
+  at startup.
+- Base-image uv variables (UV_NO_CACHE, UV_PYTHON_BIN_DIR) are ignored by the installer.
+- Launch panel: relay retries read as waiting, not errors; the Vast login banner is
+  hidden from the install log; the sidebar labels an old server as "last used".

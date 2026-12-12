@@ -6,6 +6,7 @@ import {
   realtimeEnd,
   realtimeHealth,
   realtimeOffer,
+  realtimeWarmup,
   realtimeStats,
 } from "../api";
 import { invoke } from "@tauri-apps/api/core";
@@ -535,6 +536,13 @@ export function RealtimePage({ online, visible = true }: Props) {
         transport === "tunnel" ||
         (transport === "auto" && inboundMedia !== "direct" && !hasRelay);
       if (useTunnel) {
+        // Load the model first: audio sent while it loads would queue up and
+        // add its load time to the delay for the whole session. Workers
+        // without the endpoint fall back to loading on connect.
+        setLinkState("loading the voice model");
+        await realtimeWarmup(ticket.session_id, ticket.token).catch((error) => {
+          if (!String(error).includes("404")) throw error;
+        });
         await startTunnel(ticket, stream);
         return;
       }

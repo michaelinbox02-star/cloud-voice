@@ -263,7 +263,9 @@ function App() {
               ? gpu?.name ?? "GPU worker"
               : launch.running
                 ? "launching a rental…"
-                : server.host || "rent, run locally or add a server"}
+                : server.host
+                  ? `last used: ${server.host}`
+                  : "rent, run locally or add a server"}
           </div>
           {online && gpu && (
             <>

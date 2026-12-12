@@ -20,7 +20,7 @@ use tauri::{Emitter, Manager};
 use worker::{Connection, Tunnel};
 
 /// Worker revision the installer checks out. Bump after every worker change.
-pub(crate) const WORKER_RELEASE: &str = "8690060b1c1a0659ff878cbf307c7a6d6f7bec15";
+pub(crate) const WORKER_RELEASE: &str = "dc9a916d4d2f4b86e4ac462de2a0ce341be3d8a7";
 
 const KEYRING_SERVICE: &str = "cloud-voice-studio";
 
@@ -246,6 +246,22 @@ fn spawn_follow(app: &tauri::AppHandle, input: &ServerInput, remote: &str, appen
     Ok((child, log_path))
 }
 
+/// The last log line that explains a failure: skips blank lines and the
+/// banner some hosts print on every SSH login.
+fn last_meaningful_line(log_path: &Path) -> Option<String> {
+    let text = fs::read_to_string(log_path).ok()?;
+    text.lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| {
+            !line.is_empty()
+                && !line.starts_with("Welcome to vast.ai")
+                && !line.starts_with("Have fun")
+                && !line.contains("double check your ssh key")
+        })
+        .map(|line| line.chars().take(400).collect())
+}
+
 /// Server-side install: check out the pinned revision, start the installer
 /// under nohup (once), then follow its log.
 fn deploy_script(repository: &str, release: &str, runtime: &str) -> String {
@@ -254,7 +270,9 @@ fn deploy_script(repository: &str, release: &str, runtime: &str) -> String {
 if [ \"$(id -u)\" -eq 0 ]; then apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git ca-certificates curl >/dev/null; \
 else sudo -n apt-get update -qq && sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git ca-certificates curl >/dev/null; fi; fi; \
 if [ ! -d \"$HOME/cloud-voice/.git\" ]; then git clone --quiet '{repository}' \"$HOME/cloud-voice\"; fi; \
-cd \"$HOME/cloud-voice\"; git fetch --quiet origin; git checkout --detach {release} >/dev/null 2>&1; \
+cd \"$HOME/cloud-voice\"; git fetch --quiet origin; \
+if ! git cat-file -e '{release}^{{commit}}' 2>/dev/null; then echo 'Worker revision {release} is not on {repository} yet. Push this version of Cloud Voice Studio to GitHub, then install again.' >&2; exit 12; fi; \
+git checkout --quiet --force --detach {release}; \
 if [ ! -f \"$HOME/cloud-voice-install.exit\" ] && kill -0 \"$(cat \"$HOME/cloud-voice-install.pid\" 2>/dev/null || echo none)\" 2>/dev/null; then echo 'An installation is already running on this server; following it.'; else \
 rm -f \"$HOME/cloud-voice-install.exit\"; echo \"Worker revision $(git rev-parse --short HEAD)\" > \"$HOME/cloud-voice-install.log\"; \
 nohup bash -c 'echo $$ > \"$HOME/cloud-voice-install.pid\"; cd \"$HOME/cloud-voice\" && CLOUD_VOICE_RUNTIME={runtime} bash scripts/bootstrap.sh; echo $? > \"$HOME/cloud-voice-install.exit\"' >> \"$HOME/cloud-voice-install.log\" 2>&1 < /dev/null & sleep 1; fi; \
@@ -342,7 +360,10 @@ fn deploy_status(app: tauri::AppHandle, state: tauri::State<'_, AppState>) -> Re
             Some(255) => Err(
                 "The SSH connection dropped. The installer keeps running on the server; press Reattach to follow it.".into(),
             ),
-            Some(code) => Err(format!("The installer failed with exit code {code}. Read the log for the cause.")),
+            Some(code) => Err(match last_meaningful_line(&process.log_path) {
+                Some(line) => format!("The installer failed (exit code {code}): {line}"),
+                None => format!("The installer failed with exit code {code}. Read the log for the cause."),
+            }),
             None => Err("The SSH session was stopped. The installer keeps running on the server; press Reattach.".into()),
         });
     }
@@ -795,6 +816,15 @@ fn realtime_offer(
     })
 }
 
+/// Load the realtime model and voice before the tunnelled stream opens.
+#[tauri::command(async)]
+fn realtime_warmup(state: tauri::State<'_, AppState>, session_id: String, token: String) -> Result<Value, String> {
+    let payload = serde_json::json!({ "session_id": session_id, "token": token });
+    with_connection(&state, |connection| {
+        connection.signaling_request("POST", "/v1/warmup", Some(payload), Some(900))
+    })
+}
+
 #[tauri::command(async)]
 fn realtime_stats(state: tauri::State<'_, AppState>, session_id: String) -> Result<Value, String> {
     with_connection(&state, |connection| {
@@ -1145,6 +1175,7 @@ pub fn run() {
         .setup(|app| {
             let directory = app.path().app_data_dir()?;
             fs::create_dir_all(&directory)?;
+            worker::remove_stale_logs(&directory);
             let state = app.state::<AppState>();
             *state.data_dir.lock().unwrap() = Some(directory);
             vast::start_guard(app.handle().clone());
@@ -1190,6 +1221,7 @@ pub fn run() {
             stage_preview,
             realtime_begin,
             realtime_offer,
+            realtime_warmup,
             realtime_stats,
             realtime_end,
             realtime_health,
@@ -1254,7 +1286,11 @@ mod deploy_tests {
     /// Runs the real install and follow scripts in Bash against a fake
     /// repository whose installer prints, sleeps and exits with a chosen code.
     fn run(exit_code: u8) -> (i32, String) {
-        let home = std::env::temp_dir().join(format!("cv-deploy-{}-{exit_code}", std::process::id()));
+        run_with(exit_code, true)
+    }
+
+    fn run_with(exit_code: u8, release_published: bool) -> (i32, String) {
+        let home = std::env::temp_dir().join(format!("cv-deploy-{}-{exit_code}-{release_published}", std::process::id()));
         let _ = fs::remove_dir_all(&home);
         let repo = home.join("cloud-voice");
         fs::create_dir_all(repo.join("scripts")).unwrap();
@@ -1266,7 +1302,10 @@ mod deploy_tests {
         .unwrap();
         // git is stubbed: the clone exists and fetch/checkout succeed.
         let script = deploy_script("https://github.com/owner/repo", "abc123", "auto");
-        let wrapped = format!("git() {{ case \"$1\" in rev-parse) echo abc123;; *) return 0;; esac; }}; export -f git; {script}");
+        let cat_file = if release_published { 0 } else { 1 };
+        let wrapped = format!(
+            "git() {{ case \"$1\" in rev-parse) echo abc123;; cat-file) return {cat_file};; *) return 0;; esac; }}; export -f git; {script}"
+        );
         let output = Command::new("bash")
             .arg("-c")
             .arg(&wrapped)
@@ -1291,5 +1330,13 @@ mod deploy_tests {
     fn installer_failure_is_reported() {
         let (code, text) = run(7);
         assert_eq!(code, 7, "{text}");
+    }
+
+    #[test]
+    #[ignore = "needs bash (Git Bash on Windows)"]
+    fn unpublished_release_says_to_push() {
+        let (code, text) = run_with(0, false);
+        assert_eq!(code, 12, "{text}");
+        assert!(text.contains("is not on https://github.com/owner/repo yet"), "{text}");
     }
 }

@@ -185,6 +185,10 @@ export const realtimeBegin = (
 export const realtimeOffer = (sessionId: string, token: string, sdp: string, kind: string) =>
   invoke<RealtimeAnswer>("realtime_offer", { sessionId, token, sdp, kind });
 
+/** Loads the realtime model for a session; older workers answer 404. */
+export const realtimeWarmup = (sessionId: string, token: string) =>
+  invoke<{ status: string; seconds?: number }>("realtime_warmup", { sessionId, token });
+
 export const realtimeStats = (sessionId: string) =>
   invoke<RealtimeStats>("realtime_stats", { sessionId });
 
